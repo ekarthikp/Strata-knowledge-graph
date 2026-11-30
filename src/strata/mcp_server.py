@@ -1,0 +1,237 @@
+"""Model Context Protocol server (stdio transport).
+
+Any MCP-capable agent (Claude Code, Claude Desktop, Cursor, Codex CLI, Gemini
+CLI, VS Code agents ...) can mount the graph with one config entry::
+
+    {"mcpServers": {"strata": {"command": "strata", "args": ["serve", "--db", "/abs/path/.strata/graph.db"]}}}
+
+The protocol layer is implemented directly (JSON-RPC 2.0, newline-delimited)
+so the server has no dependencies beyond Strata itself. Tool results are
+compact JSON (or Markdown for ``kg_context``) and are size-capped, because the
+reader is a model with a context window.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import traceback
+from typing import Any, Callable
+
+from . import __version__
+from .api import NotFound, Strata
+from .query.cypher import CypherError
+
+PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+MAX_RESULT_CHARS = 60_000
+
+INSTRUCTIONS = """Strata is a knowledge graph of this project's code, documentation, data and git history.
+Use it instead of grepping and opening files one by one.
+
+Typical flow: kg_overview once to orient -> kg_search to find entry points -> kg_context for a
+task-sized bundle of the relevant source -> kg_traverse / kg_paths / kg_impact for structure ->
+kg_query (Cypher subset; see kg_schema) for anything else.
+
+Nodes are referenced by uid, qualified name (pkg.mod.Class.method), dotted suffix (Class.method), bare name or
+file path. Every node has path:line so you can open the exact span. Edges that come from analysis carry a
+confidence in [0,1]: 1.0 = stated in the source or resolved through imports and scopes; 0.7-0.95 = resolved
+through inferred types or naming conventions; below 0.6 = name-only or heuristic link. Pass min_conf to
+restrict to solid edges. Call kg_refresh after editing files."""
+
+
+def _s(desc: str, **kw: Any) -> dict:
+    return {"type": "string", "description": desc, **kw}
+
+
+def _i(desc: str, default: int) -> dict:
+    return {"type": "integer", "description": f"{desc} (default {default})"}
+
+
+def _n(desc: str, default: float) -> dict:
+    return {"type": "number", "description": f"{desc} (default {default})"}
+
+
+def _arr(desc: str) -> dict:
+    return {"type": "array", "items": {"type": "string"}, "description": desc}
+
+
+_KINDS = "Node kinds or groups to keep, e.g. function, method, class, table, chunk, symbol, callable, doc, data, test"
+_TYPES = "Edge types to follow, e.g. CALLS, INHERITS, READS, WRITES, DERIVES_FROM, MENTIONS. Default: all semantic edges"
+_DIR = {"type": "string", "enum": ["out", "in", "both"]}
+
+TOOLS: list[dict[str, Any]] = [
+    {"name": "kg_overview",
+     "description": "Orient yourself: sources, size, languages, main areas, most central symbols, entry points, "
+                    "tables and documents. Call once at the start of a session.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "kg_schema",
+     "description": "Node kinds, edge types and their direction, queryable properties and example kg_query patterns.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "kg_search",
+     "description": "Find nodes by exact name, identifier or natural-language description (hybrid: symbol lookup + "
+                    "BM25 + vectors, ranked with graph importance). Returns uid, kind, location and a snippet.",
+     "inputSchema": {"type": "object", "required": ["query"], "properties": {
+         "query": _s("Identifier (url_for, Flask.run), path, or free text ('where are sessions signed')"),
+         "kinds": _arr(_KINDS), "limit": _i("Max results", 10),
+         "path_prefix": _s("Only nodes under this path"), "source": _s("Only this source / repo name")}}},
+    {"name": "kg_node",
+     "description": "Everything about one node: location, signature, docstring, source code (or text / schema), "
+                    "containers and its relationships grouped by type.",
+     "inputSchema": {"type": "object", "required": ["ref"], "properties": {
+         "ref": _s("uid, qualified name, Class.method, bare name or file path"),
+         "code": {"type": "boolean", "description": "Include source / text body (default true)"},
+         "relations": _i("Relations listed per group; 0 to omit", 8)}}},
+    {"name": "kg_neighbors",
+     "description": "Direct relationships of a node, grouped as '<TYPE> out' / '<TYPE> in' with totals. "
+                    "Use for callers ('CALLS in'), callees ('CALLS out'), subclasses ('INHERITS in'), readers of a table.",
+     "inputSchema": {"type": "object", "required": ["ref"], "properties": {
+         "ref": _s("Node reference"), "types": _arr(_TYPES), "direction": _DIR,
+         "limit": _i("Max per group", 25), "min_conf": _n("Minimum edge confidence", 0.0)}}},
+    {"name": "kg_traverse",
+     "description": "Multi-hop closure from a node (BFS up to `depth`). Each result includes the path that reached "
+                    "it. direction=out follows edges forward (what does X depend on / call transitively); "
+                    "direction=in follows them backward (what leads to X).",
+     "inputSchema": {"type": "object", "required": ["ref"], "properties": {
+         "ref": _s("Start node"), "types": _arr(_TYPES), "direction": _DIR, "depth": _i("Max hops, 1-12", 3),
+         "kinds": _arr(_KINDS), "min_conf": _n("Minimum edge confidence", 0.0), "limit": _i("Max results", 60)}}},
+    {"name": "kg_paths",
+     "description": "How are two things connected? Returns the k shortest paths between two nodes across code, "
+                    "docs, data and tests (hub nodes such as directories and commits are not used as shortcuts).",
+     "inputSchema": {"type": "object", "required": ["from", "to"], "properties": {
+         "from": _s("Start node reference"), "to": _s("End node reference"), "types": _arr(_TYPES),
+         "max_depth": _i("Max hops", 6), "k": _i("Number of paths", 3), "direction": _DIR}}},
+    {"name": "kg_impact",
+     "description": "Blast radius of changing a node: direct and transitive dependents with the dependency chain, "
+                    "tests to run, docs that mention it, affected files, downstream tables, and files that "
+                    "historically change together with it. Use before editing or refactoring.",
+     "inputSchema": {"type": "object", "required": ["ref"], "properties": {
+         "ref": _s("Symbol, file, table or column"), "depth": _i("Max dependency hops", 3),
+         "min_conf": _n("Minimum path confidence", 0.5), "limit": _i("Max items per section", 40)}}},
+    {"name": "kg_context",
+     "description": "Best single call for 'I need to work on X': returns relevance-ranked source code, signatures, "
+                    "doc passages and the edges between them, packed into a token budget (Markdown).",
+     "inputSchema": {"type": "object", "required": ["task"], "properties": {
+         "task": _s("What you are trying to do or understand"),
+         "budget_tokens": _i("Approximate token budget", 6000),
+         "seeds": _arr("Node references that must anchor the context"), "kinds": _arr(_KINDS),
+         "include_tests": {"type": "boolean", "description": "Include test code (default false)"}}}},
+    {"name": "kg_query",
+     "description": "Run a read-only Cypher-subset query for anything the other tools do not cover. Supports "
+                    "MATCH with labels, property maps, typed/directed/variable-length relationships (*1..5), path "
+                    "variables, WHERE (AND/OR/NOT, =, <>, <, >, =~, IN, STARTS WITH, ENDS WITH, CONTAINS, IS NULL), "
+                    "RETURN with DISTINCT, count/collect/min/max/sum/avg, ORDER BY, SKIP, LIMIT. See kg_schema.",
+     "inputSchema": {"type": "object", "required": ["cypher"], "properties": {
+         "cypher": _s('e.g. MATCH (t:test)-[:TESTS]->(f {name:"parse"}) RETURN t.qname, t.path LIMIT 20'),
+         "limit": _i("Default row limit when the query has no LIMIT", 50),
+         "min_conf": _n("Ignore edges below this confidence", 0.0)}}},
+    {"name": "kg_refresh",
+     "description": "Incrementally re-index the local sources (only changed files are re-parsed). Call after edits.",
+     "inputSchema": {"type": "object", "properties": {}}},
+]  # fmt: skip
+for _t in TOOLS:
+    _t["annotations"] = {"readOnlyHint": _t["name"] != "kg_refresh", "openWorldHint": False}
+
+
+class Server:
+    def __init__(self, db: str | None = None, read_only: bool = False):
+        self.kg = Strata(db, read_only=read_only)
+        self.read_only = read_only
+        a = self.kg
+        self.handlers: dict[str, Callable[[dict], Any]] = {
+            "kg_overview": lambda p: a.overview(),
+            "kg_schema": lambda p: a.schema(),
+            "kg_search": lambda p: a.search(p["query"], p.get("kinds"), int(p.get("limit", 10)), p.get("source"),
+                                            p.get("path_prefix")),
+            "kg_node": lambda p: a.node(p["ref"], code=p.get("code", True), relations=int(p.get("relations", 8))),
+            "kg_neighbors": lambda p: a.neighbors(p["ref"], p.get("types"), p.get("direction", "both"),
+                                                  int(p.get("limit", 25)), float(p.get("min_conf", 0.0))),
+            "kg_traverse": lambda p: a.traverse(p["ref"], p.get("types"), p.get("direction", "out"),
+                                                int(p.get("depth", 3)), float(p.get("min_conf", 0.0)), p.get("kinds"),
+                                                int(p.get("limit", 60))),
+            "kg_paths": lambda p: a.paths(p["from"], p["to"], p.get("types"), int(p.get("max_depth", 6)),
+                                          int(p.get("k", 3)), p.get("direction", "both")),
+            "kg_impact": lambda p: a.impact(p["ref"], int(p.get("depth", 3)), float(p.get("min_conf", 0.5)),
+                                            int(p.get("limit", 40))),
+            "kg_context": lambda p: a.context(p["task"], int(p.get("budget_tokens", 6000)), p.get("seeds"),
+                                              p.get("kinds"), bool(p.get("include_tests", False)))["text"],
+            "kg_query": lambda p: a.query(p["cypher"], int(p.get("limit", 50)), float(p.get("min_conf", 0.0))),
+            "kg_refresh": lambda p: self._refresh(),
+        }  # fmt: skip
+
+    def _refresh(self) -> Any:
+        if self.read_only:
+            return {"error": "server was started with --read-only"}
+        reps = self.kg.refresh()
+        return [{k: v for k, v in r.items() if k != "finalize"} for r in reps]
+
+    def tools(self) -> list[dict]:
+        return [t for t in TOOLS if not (self.read_only and t["name"] == "kg_refresh")]
+
+    def call(self, name: str, args: dict) -> tuple[str, bool]:
+        h = self.handlers.get(name)
+        if h is None:
+            return f"unknown tool {name!r}", True
+        try:
+            res = h(args or {})
+        except (NotFound, CypherError, KeyError, ValueError) as exc:
+            msg = f"missing argument {exc}" if isinstance(exc, KeyError) else str(exc)
+            return f"{type(exc).__name__}: {msg}", True
+        except Exception as exc:  # never take the server down
+            print(traceback.format_exc(), file=sys.stderr)
+            return f"internal error: {type(exc).__name__}: {exc}", True
+        text = res if isinstance(res, str) else json.dumps(res, separators=(",", ":"), ensure_ascii=False, default=str)
+        if len(text) > MAX_RESULT_CHARS:
+            text = text[:MAX_RESULT_CHARS] + f"\n... [truncated {len(text) - MAX_RESULT_CHARS} chars; narrow the request]"
+        return text, False
+
+    def handle(self, msg: dict) -> dict | None:
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        if method is None:
+            return None  # a response to something we never asked
+        if method == "initialize":
+            want = params.get("protocolVersion")
+            ver = want if want in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+            result: Any = {"protocolVersion": ver, "capabilities": {"tools": {"listChanged": False}},
+                           "serverInfo": {"name": "strata", "version": __version__}, "instructions": INSTRUCTIONS}  # fmt: skip
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": self.tools()}
+        elif method == "tools/call":
+            text, is_err = self.call(params.get("name", ""), params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": is_err}
+        elif method in ("resources/list", "resources/templates/list", "prompts/list"):
+            key = {"resources/list": "resources", "resources/templates/list": "resourceTemplates", "prompts/list": "prompts"}[method]
+            result = {key: []}
+        elif mid is None:
+            return None  # notification
+        else:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
+        if mid is None:
+            return None
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+    def serve(self, stdin=None, stdout=None) -> None:
+        stdin = stdin or sys.stdin
+        stdout = stdout or sys.stdout
+        for line in stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                resp: Any = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+            else:
+                if isinstance(msg, list):
+                    resp = [r for r in (self.handle(m) for m in msg) if r is not None] or None
+                else:
+                    resp = self.handle(msg)
+            if resp is not None:
+                stdout.write(json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n")
+                stdout.flush()
+
+
+def main(db: str | None = None, read_only: bool = False) -> None:
+    Server(db, read_only).serve()

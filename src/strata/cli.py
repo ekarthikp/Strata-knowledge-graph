@@ -1,0 +1,193 @@
+"""Command line interface. ``strata --help`` lists everything."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from typing import Any
+
+from . import __version__
+from .api import DEFAULT_DB, NotFound, Strata
+from .query.cypher import CypherError
+
+
+def _print(obj: Any) -> None:
+    if isinstance(obj, str):
+        print(obj)
+    else:
+        print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="strata", description="Knowledge graph for code, docs and data - built for agents.")
+    p.add_argument("--version", action="version", version=f"strata {__version__}")
+    p.add_argument("--db", default=None, help=f"graph database file (default: $STRATA_DB or {DEFAULT_DB})")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    a = sub.add_parser("index", help="index sources: directories, files, git URLs, s3://..., postgresql://...")
+    a.add_argument("uris", nargs="+")
+    a.add_argument("--name", help="source name (single URI only)")
+    a.add_argument("--no-history", action="store_true", help="skip git history mining")
+    a.add_argument("--max-commits", type=int, default=2000)
+    a.add_argument("--ref", help="git branch / tag to check out (remote URLs)")
+    a.add_argument("--depth", type=int, help="shallow clone depth (remote URLs)")
+    a.add_argument("--workers", type=int, help="parser processes (default: CPU count, max 8)")
+    a.add_argument("--include", action="append", help="glob of paths to include (repeatable)")
+    a.add_argument("--exclude", action="append", help="glob of paths to exclude (repeatable)")
+    a.add_argument("--no-gitignore", action="store_true", help="index files even if git ignores them")
+    a.add_argument("--no-samples", action="store_true", help="never store example values from data files")
+    a.add_argument("--no-vectors", action="store_true", help="skip the embedding pass")
+    a.add_argument("--embedder", help="hash (default), st:<sentence-transformers model>, or module:function")
+    a.add_argument("--sql-dialect", help="sqlglot dialect for .sql files (postgres, bigquery, snowflake, ...)")
+    a.add_argument("-q", "--quiet", action="store_true")
+
+    sub.add_parser("refresh", help="incrementally re-index all local sources")
+    sub.add_parser("status", help="node / edge counts")
+    sub.add_parser("overview", help="orientation summary of the graph")
+    sub.add_parser("schema", help="node kinds, edge types, example queries")
+
+    a = sub.add_parser("search", help="hybrid search")
+    a.add_argument("query")
+    a.add_argument("-k", "--kind", action="append")
+    a.add_argument("-n", "--limit", type=int, default=10)
+    a.add_argument("--path-prefix")
+
+    a = sub.add_parser("show", help="details and source of one node")
+    a.add_argument("ref")
+    a.add_argument("--no-code", action="store_true")
+
+    for name, hlp in (("neighbors", "direct relationships of a node"), ("traverse", "multi-hop closure from a node")):
+        a = sub.add_parser(name, help=hlp)
+        a.add_argument("ref")
+        a.add_argument("-t", "--type", action="append", help="edge type (repeatable)")
+        a.add_argument("--dir", choices=["out", "in", "both"], default="both" if name == "neighbors" else "out")
+        a.add_argument("--min-conf", type=float, default=0.0)
+        a.add_argument("-n", "--limit", type=int, default=25 if name == "neighbors" else 60)
+        if name == "traverse":
+            a.add_argument("--depth", type=int, default=3)
+            a.add_argument("-k", "--kind", action="append")
+
+    a = sub.add_parser("path", help="how two nodes are connected")
+    a.add_argument("a")
+    a.add_argument("b")
+    a.add_argument("--depth", type=int, default=6)
+    a.add_argument("-k", type=int, default=3)
+    a.add_argument("-t", "--type", action="append")
+
+    a = sub.add_parser("impact", help="blast radius of changing a node")
+    a.add_argument("ref")
+    a.add_argument("--depth", type=int, default=3)
+    a.add_argument("--min-conf", type=float, default=0.5)
+
+    a = sub.add_parser("context", help="token-budgeted context for a task")
+    a.add_argument("task")
+    a.add_argument("--budget", type=int, default=6000)
+    a.add_argument("--seed", action="append")
+    a.add_argument("--tests", action="store_true")
+
+    a = sub.add_parser("query", help="run a Cypher-subset query")
+    a.add_argument("cypher")
+    a.add_argument("--min-conf", type=float, default=0.0)
+    a.add_argument("-n", "--limit", type=int, default=50)
+
+    a = sub.add_parser("serve", help="run the MCP server on stdio")
+    a.add_argument("--read-only", action="store_true")
+
+    a = sub.add_parser("mcp-config", help="print the MCP config entry for your agent")
+
+    a = sub.add_parser("export", help="export the graph")
+    a.add_argument("--format", choices=["jsonl", "neo4j-csv", "graphml"], default="jsonl")
+    a.add_argument("-o", "--out", required=True)
+
+    a = sub.add_parser("remove", help="remove a source from the graph")
+    a.add_argument("source")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    db = args.db or DEFAULT_DB
+    if args.cmd == "serve":
+        from .mcp_server import main as serve
+
+        serve(db, args.read_only)
+        return 0
+    if args.cmd == "mcp-config":
+        _print({"mcpServers": {"strata": {"command": "strata", "args": ["serve", "--db", os.path.abspath(db)]}}})
+        print("\n# Claude Code:  claude mcp add strata -- strata serve --db " + os.path.abspath(db), file=sys.stderr)
+        return 0
+    if args.cmd != "index" and not os.path.exists(db):
+        print(f"no graph at {db}. Run: strata index <path-or-url>", file=sys.stderr)
+        return 2
+    kg = Strata(db)
+    try:
+        if args.cmd == "index":
+            log = (lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr))
+            options = {k: v for k, v in (("no_samples", args.no_samples), ("no_vectors", args.no_vectors),
+                                         ("embedder", args.embedder), ("sql_dialect", args.sql_dialect)) if v}  # fmt: skip
+            t0 = time.time()
+            reps = kg.index(*args.uris, log=log, workers=args.workers, options=options,
+                            name=args.name if len(args.uris) == 1 else None, history=not args.no_history,
+                            max_commits=args.max_commits, ref=args.ref, depth=args.depth, include=args.include,
+                            exclude=args.exclude, gitignore=not args.no_gitignore)  # fmt: skip
+            st = kg.stats()
+            for r in reps:
+                print(f"{r['source']}: {r['indexed']} indexed, {r['unchanged']} unchanged, {r['removed']} removed, "
+                      f"{r['errors']} with errors" + (f", {r['history']} commits" if r.get("history") else ""))  # fmt: skip
+            print(f"graph: {st['nodes']:,} nodes, {st['edges']:,} edges  ({time.time() - t0:.1f}s)  -> {db}")
+        elif args.cmd == "refresh":
+            _print([{k: v for k, v in r.items() if k != "finalize"} for r in kg.refresh()])
+        elif args.cmd == "status":
+            _print(kg.stats())
+        elif args.cmd == "overview":
+            _print(kg.overview())
+        elif args.cmd == "schema":
+            _print(kg.schema())
+        elif args.cmd == "search":
+            for h in kg.search(args.query, args.kind, args.limit, path_prefix=args.path_prefix):
+                print(f"{h['score']:.3f}  {h['kind']:<9} {h.get('qname') or h['name']}  [{h.get('loc', '')}]")
+                if h.get("snippet"):
+                    print(f"         {h['snippet'][:150]}")
+        elif args.cmd == "show":
+            _print(kg.node(args.ref, code=not args.no_code))
+        elif args.cmd == "neighbors":
+            _print(kg.neighbors(args.ref, args.type, args.dir, args.limit, args.min_conf))
+        elif args.cmd == "traverse":
+            _print(kg.traverse(args.ref, args.type, args.dir, args.depth, args.min_conf, args.kind, args.limit))
+        elif args.cmd == "path":
+            _print(kg.paths(args.a, args.b, args.type, args.depth, args.k))
+        elif args.cmd == "impact":
+            _print(kg.impact(args.ref, args.depth, args.min_conf))
+        elif args.cmd == "context":
+            print(kg.context(args.task, args.budget, args.seed, include_tests=args.tests)["text"])
+        elif args.cmd == "query":
+            res = kg.query(args.cypher, args.limit, args.min_conf)
+            print("\t".join(res["columns"]))
+            for row in res["rows"]:
+                print("\t".join(json.dumps(v, ensure_ascii=False, default=str) if not isinstance(v, str) else v for v in row))
+            print(f"-- {res['row_count']} rows, {res['stats']['ms']} ms" + (", truncated" if res["truncated"] else ""),
+                  file=sys.stderr)  # fmt: skip
+        elif args.cmd == "export":
+            from . import export
+
+            fn = {"jsonl": export.export_jsonl, "neo4j-csv": export.export_neo4j_csv, "graphml": export.export_graphml}
+            _print(fn[args.format](kg.store, args.out))
+        elif args.cmd == "remove":
+            ok = kg.store.remove_source(args.source)
+            if ok:
+                from .pipeline import Indexer
+
+                Indexer(kg.store).finalize(force=True)
+            print("removed" if ok else f"no source named {args.source!r}")
+    except (NotFound, CypherError, FileNotFoundError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        kg.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
