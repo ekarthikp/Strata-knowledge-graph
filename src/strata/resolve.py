@@ -88,6 +88,7 @@ class Resolver:
         self.uid2id: dict[str, int] = {}
         self.by_qname: dict[str, list[int]] = defaultdict(list)
         self.py_modules: dict[str, int] = {}
+        self.py_alias: dict[str, str] = {}  # path-spelled module name -> the name its symbols are filed under
         self.py_imports: dict[int, dict[str, str]] = {}
         self.py_stars: dict[int, list[str]] = {}
         self.attr_types: dict[int, dict[str, str]] = {}
@@ -119,6 +120,14 @@ class Resolver:
                 self.file_by_path[(sid, path)] = nid
                 if lang == "python" and qname:
                     self.py_modules.setdefault(qname, nid)
+                    # `src/preview.py` without `src/__init__.py` is module `preview` to code run from
+                    # inside src/, and `src.preview` to code run from the repository root. Both are in use.
+                    alias = path[:-3].replace("/", ".") if path.endswith(".py") else None
+                    if alias and alias.endswith(".__init__"):
+                        alias = alias[:-9]
+                    if alias and alias != qname:
+                        self.py_alias.setdefault(alias, qname)
+                        self.py_modules.setdefault(alias, nid)
             if props:
                 if '"default_export"' in props:
                     self.default_export[nid] = json.loads(props).get("default_export")
@@ -588,6 +597,14 @@ class Resolver:
         if depth > 6:
             return None
         parts = q.split(".")
+        if self.py_alias:
+            for i in range(len(parts), 0, -1):
+                real = self.py_alias.get(".".join(parts[:i]))
+                if real is not None:
+                    r = self._q(".".join([real] + parts[i:]), depth + 1)
+                    if r is not None:
+                        return r
+                    break
         for i in range(len(parts) - 1, 0, -1):
             pids = self.by_qname.get(".".join(parts[:i]))
             if not pids:

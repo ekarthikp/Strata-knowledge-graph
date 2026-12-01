@@ -66,13 +66,17 @@ Follow this order. Stop as soon as you have what the task needs.
 | Map | `strata architecture` | components recovered from real dependencies, with key symbols and who depends on whom |
 | Gather | `strata context "<task>" --budget 4000` | ranked source code, signatures and doc passages for a task, with the edges between them |
 | Inspect | `strata show <ref>` | location, signature, docstring, source, relations |
-| Relations | `strata neighbors <ref> -t CALLS --dir in` | direct callers; `--dir out` for callees |
-| Multi-hop | `strata traverse <ref> -t CALLS --depth 4 --dir in` | closure, each result with the path that reached it |
+| Who calls it | `strata callers <ref>` (`--depth 2` for callers of callers) | one line per caller, `path:lines  Enclosing.function`, then a text check: the grep for that name, already run, with every matching line accounted for (calls inside the listed callers, calls the graph did not link, imports, uses as a value, look-alikes). Read the check instead of grepping the name again: a grep returns exactly those lines. Only the lines it lists under "NOT linked" or "uses as a value" can hold something the caller list does not. |
+| Where is a name used | `strata refs <name>` | every occurrence, already attributed to its function and labelled call / import / definition / mention. Use it instead of grep plus reading files to see what each hit is inside. |
+| What is at a line | `strata where path/file.py:120 other.py:44` | the function or class each location is inside |
+| Who touches a table | `strata users <table>` | functions whose SQL reads or writes it, then any other code that mentions it |
+| Other relations | `strata neighbors <ref> -t INHERITS --dir in` | any edge type, one line per neighbour; `--json` for the full records |
+| Multi-hop | `strata traverse <ref> -t CALLS --depth 4 --dir out` | closure by depth |
 | Connect | `strata path <a> <b>` | how two things relate, across code, docs and data |
 | Before editing | `strata impact <ref> --depth 3` | dependents with the chain, tests to run, docs to review, files that change together |
 | Anything else | `strata query '<cypher>'` | pattern queries, see below |
 
-A `<ref>` can be a uid (`shop:src/shop/api.py::OrderService.handle`), a qualified name (`shop.api.OrderService.handle`), a dotted suffix (`OrderService.handle`), a bare name, or a file path. If a bare name is ambiguous, the result lists `other_matches`; pick the right one and use its uid.
+A `<ref>` can be a uid (`shop:src/shop/api.py::OrderService.handle`), a qualified name (`shop.api.OrderService.handle`), a dotted suffix (`OrderService.handle`), a bare name, a file path, or `src/shop/api.py:OrderService.handle`. A miss answers with "did you mean" candidates. If a bare name is ambiguous, the result lists `other_matches`; pick the right one and use its uid.
 
 Filters: `-k function -k class` restricts kinds on `search` and `traverse`; `-t` restricts edge types; `-n` caps results. On `path`, `-k` is the number of paths.
 

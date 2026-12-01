@@ -51,7 +51,7 @@ DB_SCHEMES = {
 FS_SCHEMES = {"s3", "s3a", "gs", "gcs", "abfs", "abfss", "az", "adl", "hdfs", "webhdfs", "memory", "ftp", "sftp",
               "oss", "r2", "smb"}  # fmt: skip
 #: Bump when extractor output changes so existing graphs re-extract on the next run.
-EXTRACT_VERSION = "7"
+EXTRACT_VERSION = "8"
 HASH_LIMIT = 64 * 1024 * 1024
 MAX_TEXT_BYTES = 5 * 1024 * 1024
 _TEXT_KEYS = {"python", "treesitter", "markdown", "rst", "text", "html", "notebook", "sql", "config", "manifest"}

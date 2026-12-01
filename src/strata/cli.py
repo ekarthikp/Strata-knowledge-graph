@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any
 
-from . import __version__
+from . import __version__, structure
 from .api import DEFAULT_DB, NotFound, Strata
 from .query.cypher import CypherError
 
@@ -18,6 +18,11 @@ def _print(obj: Any) -> None:
         print(obj)
     else:
         print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
+
+
+def _plain(d: dict) -> dict:
+    """Replace Node objects by their brief form so a result can be printed as JSON."""
+    return {k: (v.brief() if hasattr(v, "brief") else v) for k, v in d.items()}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -67,9 +72,31 @@ def _parser() -> argparse.ArgumentParser:
         a.add_argument("--dir", choices=["out", "in", "both"], default="both" if name == "neighbors" else "out")
         a.add_argument("--min-conf", type=float, default=0.0)
         a.add_argument("-n", "--limit", type=int, default=25 if name == "neighbors" else 60)
+        a.add_argument("--json", action="store_true", help="full JSON instead of one line per result")
         if name == "traverse":
             a.add_argument("--depth", type=int, default=3)
             a.add_argument("-k", "--kind", action="append")
+
+    a = sub.add_parser("callers", help="who calls a function / constructs a class, checked against the source text")
+    a.add_argument("ref", help="name, Class.method, dotted name, or path/file.py:name")
+    a.add_argument("--depth", type=int, default=1, help="2 = also the callers of the callers")
+    a.add_argument("--no-tests", action="store_true")
+    a.add_argument("--min-conf", type=float, default=0.0)
+    a.add_argument("--json", action="store_true")
+
+    a = sub.add_parser("refs", help="every occurrence of a name, each with the function it is inside (grep, attributed)")
+    a.add_argument("name")
+    a.add_argument("-n", "--limit", type=int, default=300)
+    a.add_argument("--json", action="store_true")
+
+    a = sub.add_parser("where", help="which function / class a path:line is inside")
+    a.add_argument("locations", nargs="+", metavar="path:line")
+    a.add_argument("--json", action="store_true")
+
+    a = sub.add_parser("users", help="functions whose SQL reads or writes a table, checked against the source text")
+    a.add_argument("table")
+    a.add_argument("--no-tests", action="store_true")
+    a.add_argument("--json", action="store_true")
 
     a = sub.add_parser("path", help="how two nodes are connected")
     a.add_argument("a")
@@ -169,9 +196,23 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "show":
             _print(kg.node(args.ref, code=not args.no_code))
         elif args.cmd == "neighbors":
-            _print(kg.neighbors(args.ref, args.type, args.dir, args.limit, args.min_conf))
+            res = kg.neighbors(args.ref, args.type, args.dir, args.limit, args.min_conf)
+            _print(res) if args.json else print(structure.render_neighbors(res, kg))
         elif args.cmd == "traverse":
-            _print(kg.traverse(args.ref, args.type, args.dir, args.depth, args.min_conf, args.kind, args.limit))
+            res = kg.traverse(args.ref, args.type, args.dir, args.depth, args.min_conf, args.kind, args.limit)
+            _print(res) if args.json else print(structure.render_traverse(res))
+        elif args.cmd == "callers":
+            res = kg.callers(args.ref, args.depth, args.min_conf, tests=not args.no_tests)
+            _print(_plain(res)) if args.json else print(structure.render_callers(res))
+        elif args.cmd == "refs":
+            res = kg.refs(args.name, args.limit)
+            _print(res) if args.json else print(structure.render_refs(res))
+        elif args.cmd == "where":
+            res = kg.where(*args.locations)
+            _print(res) if args.json else print(structure.render_where(res))
+        elif args.cmd == "users":
+            res = kg.table_users(args.table, tests=not args.no_tests)
+            _print(_plain(res)) if args.json else print(structure.render_table_users(res))
         elif args.cmd == "path":
             _print(kg.paths(args.a, args.b, args.type, args.depth, args.k))
         elif args.cmd == "impact":
@@ -207,7 +248,10 @@ def main(argv: list[str] | None = None) -> int:
 
                 Indexer(kg.store).finalize(force=True)
             print("removed" if ok else f"no source named {args.source!r}")
-    except (NotFound, CypherError, FileNotFoundError) as exc:
+    except NotFound as exc:
+        print(f"not found: {exc}")  # on stdout: for the caller this is the answer, and it names what to try next
+        return 1
+    except (CypherError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:

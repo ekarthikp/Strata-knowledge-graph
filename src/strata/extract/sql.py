@@ -174,7 +174,24 @@ def analyze_sql(sql: str, dialect: str | None = None) -> list[Stmt]:
     return out
 
 
+_ALTER = tuple(c for c in (getattr(exp, "Alter", None), getattr(exp, "AlterTable", None)) if c is not None)
+_TRUNCATE = tuple(c for c in (getattr(exp, "TruncateTable", None),) if c is not None)
+
+
 def _stmt(tree: Any) -> Stmt | None:
+    # schema changes: no lineage, but they are writes to the table a migration touches
+    if _ALTER and isinstance(tree, _ALTER):
+        t = tree.this
+        return Stmt("alter", _tname(t)) if isinstance(t, exp.Table) else None
+    if isinstance(tree, exp.Drop):
+        t = tree.this
+        return Stmt("drop", _tname(t)) if isinstance(t, exp.Table) and (tree.args.get("kind") or "").upper() == "TABLE" else None
+    if _TRUNCATE and isinstance(tree, _TRUNCATE):
+        ts = [x for x in (tree.expressions or []) if isinstance(x, exp.Table)]
+        return Stmt("truncate", _tname(ts[0])) if ts else None
+    if isinstance(tree, exp.Create) and (tree.args.get("kind") or "").upper() == "INDEX":
+        t = tree.this.args.get("table") if tree.this is not None else None
+        return Stmt("alter", _tname(t)) if isinstance(t, exp.Table) else None
     if isinstance(tree, exp.Create):
         kind = (tree.args.get("kind") or "").upper()
         if kind not in ("TABLE", "VIEW"):

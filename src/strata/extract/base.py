@@ -92,7 +92,8 @@ class FileCtx:
 
 SQL_HINT = re.compile(
     r"\b(select\s.+?\sfrom\s|insert\s+into\s|update\s+\S+\s+set\s|delete\s+from\s|merge\s+into\s|"
-    r"create\s+(or\s+replace\s+)?(temp(orary)?\s+)?(table|view)\s)",
+    r"create\s+(or\s+replace\s+)?(temp(orary)?\s+)?(table|view)\s|alter\s+table\s|drop\s+table\s|"
+    r"truncate\s+(table\s+)?\w|create\s+(unique\s+)?index\s)",
     re.I | re.S,
 )
 NAME_LITERAL = re.compile(r"^[A-Za-z_][\w./\\:\-]{2,119}$")

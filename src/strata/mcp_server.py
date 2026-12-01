@@ -17,7 +17,7 @@ import sys
 import traceback
 from typing import Any, Callable
 
-from . import __version__
+from . import __version__, structure
 from .api import NotFound, Strata
 from .query.cypher import CypherError
 
@@ -27,12 +27,18 @@ MAX_RESULT_CHARS = 60_000
 INSTRUCTIONS = """Strata is a knowledge graph of this project's code, documentation, data and git history.
 Use it instead of grepping and opening files one by one.
 
-Typical flow: kg_overview (and kg_architecture) once to orient -> kg_locate for an issue or kg_search for a
+Structure questions have one-call answers, one short line per result. Each ends with a text check: the grep for
+that name has already been run over the indexed files and every matching line is accounted for in the answer
+(calls, imports, uses as a value, look-alikes), so a second grep can only return the same lines:
+  who calls X / callers of callers  -> kg_callers        where is name N used, and inside which function -> kg_refs
+  which function is at file:line    -> kg_where          which functions touch table T                  -> kg_table_users
+
+Typical flow otherwise: kg_overview (and kg_architecture) once to orient -> kg_locate for an issue or kg_search for a
 name -> kg_context for a task-sized bundle of the relevant source -> kg_traverse / kg_paths / kg_impact for structure ->
 kg_query (Cypher subset; see kg_schema) for anything else.
 
-Nodes are referenced by uid, qualified name (pkg.mod.Class.method), dotted suffix (Class.method), bare name or
-file path. Every node has path:line so you can open the exact span. Edges that come from analysis carry a
+Nodes are referenced by uid, qualified name (pkg.mod.Class.method), dotted suffix (Class.method), bare name,
+file path, or path/file.py:name. Every node has path:line so you can open the exact span. Edges that come from analysis carry a
 confidence in [0,1]: 1.0 = stated in the source or resolved through imports and scopes; 0.7-0.95 = resolved
 through inferred types or naming conventions; below 0.6 = name-only or heuristic link. Pass min_conf to
 restrict to solid edges. Call kg_refresh after editing files."""
@@ -80,6 +86,35 @@ TOOLS: list[dict[str, Any]] = [
          "ref": _s("uid, qualified name, Class.method, bare name or file path"),
          "code": {"type": "boolean", "description": "Include source / text body (default true)"},
          "relations": _i("Relations listed per group; 0 to omit", 8)}}},
+    {"name": "kg_callers",
+     "description": "Who calls a function or method (or constructs a class): one line per caller as "
+                    "`path:lines  Enclosing.function`, with every line it calls from. depth=2 adds the callers of those "
+                    "callers. The result ends with a text check that is the grep for that name, already run and sorted: "
+                    "every line containing the word is accounted for as a call inside a listed caller, a call the "
+                    "graph did not link (listed), an import, a use as a value (listed - where an indirect call would "
+                    "start) or a look-alike (keyword, attribute, string, comment). Grepping the name afterwards "
+                    "returns those same lines, so read the check instead.",
+     "inputSchema": {"type": "object", "required": ["ref"], "properties": {
+         "ref": _s("Function name, Class.method, dotted name (pkg.mod.func) or path/file.py:func"),
+         "depth": _i("1 = direct callers, 2 = and their callers", 1),
+         "include_tests": {"type": "boolean", "description": "Count callers in test files (default true)"},
+         "min_conf": _n("Minimum edge confidence", 0.0)}}},
+    {"name": "kg_refs",
+     "description": "Every textual occurrence of an identifier (like grep -w), each already attributed: "
+                    "`path:line  Enclosing.function  [call -> target | import | definition | mention]  | source line`. "
+                    "Use instead of grep followed by reading files to find which function each hit is in.",
+     "inputSchema": {"type": "object", "required": ["name"], "properties": {
+         "name": _s("Identifier, exactly as written in the code"), "limit": _i("Max occurrences", 300)}}},
+    {"name": "kg_where",
+     "description": "Which function / method / class is at a path:line. Give several locations at once.",
+     "inputSchema": {"type": "object", "required": ["locations"], "properties": {
+         "locations": {"type": "array", "items": {"type": "string"}, "description": "e.g. ['src/a.py:120', 'tests/test_a.py:44']"}}}},
+    {"name": "kg_table_users",
+     "description": "Functions whose SQL reads or writes a database table: `path:line  Function  [read|write]`, followed "
+                    "by a text check listing any other place that mentions the table (SQL built at run time, migrations).",
+     "inputSchema": {"type": "object", "required": ["table"], "properties": {
+         "table": _s("Table name"),
+         "include_tests": {"type": "boolean", "description": "Include test files (default true)"}}}},
     {"name": "kg_neighbors",
      "description": "Direct relationships of a node, grouped as '<TYPE> out' / '<TYPE> in' with totals. "
                     "Use for callers ('CALLS in'), callees ('CALLS out'), subclasses ('INHERITS in'), readers of a table.",
@@ -155,6 +190,12 @@ class Server:
             "kg_search": lambda p: a.search(p["query"], p.get("kinds"), int(p.get("limit", 10)), p.get("source"),
                                             p.get("path_prefix")),
             "kg_node": lambda p: a.node(p["ref"], code=p.get("code", True), relations=int(p.get("relations", 8))),
+            "kg_callers": lambda p: structure.render_callers(a.callers(
+                p["ref"], int(p.get("depth", 1)), float(p.get("min_conf", 0.0)), tests=bool(p.get("include_tests", True)))),
+            "kg_refs": lambda p: structure.render_refs(a.refs(p["name"], int(p.get("limit", 300)))),
+            "kg_where": lambda p: structure.render_where(a.where(*p["locations"])),
+            "kg_table_users": lambda p: structure.render_table_users(
+                a.table_users(p["table"], tests=bool(p.get("include_tests", True)))),
             "kg_neighbors": lambda p: a.neighbors(p["ref"], p.get("types"), p.get("direction", "both"),
                                                   int(p.get("limit", 25)), float(p.get("min_conf", 0.0))),
             "kg_traverse": lambda p: a.traverse(p["ref"], p.get("types"), p.get("direction", "out"),

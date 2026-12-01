@@ -1,0 +1,550 @@
+"""Answers shaped for an agent that would otherwise grep.
+
+Watching models use the graph showed where their context goes: finding the
+occurrences of a name is cheap (`rg name`), turning each hit into "which
+function is this inside?" is not (they dump every ``def`` line of every file),
+and they repeat the search with grep anyway because nothing tells them whether
+the graph's list is complete.
+
+So these commands answer in one short line per result, and each one carries its
+own text check: the graph's answer is compared with a plain scan of the indexed
+files for the same name, and anything the graph does not account for is listed.
+"""
+from __future__ import annotations
+
+import bisect
+import os
+import re
+from collections import Counter, defaultdict
+from typing import TYPE_CHECKING, Any, Iterable
+
+from .model import E, K, Node
+
+if TYPE_CHECKING:
+    from .api import Strata
+
+SYMBOL_KINDS = (K.FUNCTION, K.METHOD, K.CLASS, K.INTERFACE, K.ENUM, K.TYPE)
+_TEXT_KINDS = (K.MODULE, K.FILE, K.DOCUMENT)
+_MAX_FILE = 2_000_000
+_COMMENT = re.compile(r"^\s*(#|//|--|\*|/\*)")
+_IMPORT = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|use\b|require\b|#include\b|export\s*\{)|\bimport\s*\(|\brequire\s*\(")
+
+
+def qual(n: Node) -> str:
+    """``Class.method`` as written after ``::`` in the uid; ``<module>`` for file-level code."""
+    if "::" in n.uid:
+        return re.sub(r"#\d+$", "", n.uid.split("::", 1)[1])
+    return "<module>" if n.kind in _TEXT_KINDS else n.name
+
+
+def is_test(n: Node) -> bool:
+    return bool(n.props.get("is_test") or n.props.get("in_test_file")) or bool(
+        n.path and re.search(r"(^|/)(tests?|spec|__tests__)/|(^|/)(test_[^/]+|[^/]+_test)\.\w+$", n.path))
+
+
+class Structure:
+    def __init__(self, kg: "Strata"):
+        self.kg = kg
+        self.db = kg.store.db
+        self._spans: dict[tuple, tuple[list[int], list[tuple[int, int, int]]]] = {}
+        self._shadow: dict[tuple, bool] = {}
+
+    # ------------------------------------------------------------- locations
+    def _file_spans(self, sid: int | None, path: str):
+        key = (sid, path)
+        if key not in self._spans:
+            rows = self.db.execute(
+                f"SELECT start_line, end_line, id FROM nodes WHERE source_id IS ? AND path=? AND start_line IS NOT NULL "
+                f"AND kind IN ({','.join('?' * len(SYMBOL_KINDS))}) ORDER BY start_line, end_line DESC",
+                (sid, path, *SYMBOL_KINDS)).fetchall()  # fmt: skip
+            spans = [(r[0], r[1] or r[0], r[2]) for r in rows]
+            self._spans[key] = ([s[0] for s in spans], spans)
+        return self._spans[key]
+
+    def enclosing(self, sid: int | None, path: str, line: int) -> int | None:
+        """Innermost function / method / class whose span contains ``line``."""
+        starts, spans = self._file_spans(sid, path)
+        i = bisect.bisect_right(starts, line) - 1
+        best = None
+        while i >= 0:
+            st, en, nid = spans[i]
+            if st <= line <= en and (best is None or en - st < best[0]):
+                best = (en - st, nid)
+            if best is not None and line - st > 4000:
+                break
+            i -= 1
+        return best[1] if best else None
+
+    def _module_of(self, sid: int | None, path: str) -> int | None:
+        r = self.db.execute("SELECT id FROM nodes WHERE source_id IS ? AND path=? AND kind IN ('module','file','document') "
+                            "ORDER BY kind='module' DESC LIMIT 1", (sid, path)).fetchone()  # fmt: skip
+        return r[0] if r else None
+
+    def where(self, locations: Iterable[str]) -> list[dict]:
+        """``path:line`` -> the symbol that line is inside."""
+        out = []
+        for loc in locations:
+            m = re.match(r"^(.*?):(\d+)$", loc.strip())
+            if not m:
+                out.append({"at": loc, "error": "expected path:line"})
+                continue
+            path, line = m.group(1).lstrip("./"), int(m.group(2))
+            row = self.db.execute("SELECT source_id, path FROM nodes WHERE (path=? OR path LIKE ?) AND kind IN ('module','file','document') "
+                                  "ORDER BY length(path) LIMIT 1", (path, "%/" + path)).fetchone()  # fmt: skip
+            if row is None:
+                out.append({"at": loc, "error": "no such indexed file"})
+                continue
+            nid = self.enclosing(row[0], row[1], line)
+            n = self.kg.store.node(nid) if nid is not None else None
+            out.append({"at": f"{row[1]}:{line}", "symbol": qual(n) if n else "<module>", "kind": n.kind if n else "module",
+                        "span": f"{n.start_line}-{n.end_line}" if n else None})  # fmt: skip
+        return out
+
+    # ------------------------------------------------------------- text scan
+    def mentions(self, name: str, source_id: int | None = None) -> tuple[list[tuple], bool]:
+        """Every line of the indexed text files that contains ``name`` as a whole word:
+        (source id, path, line number, text, where) with where = code | docstring | doc (a non-code file).
+        The flag says whether all sources could be read from disk."""
+        hits, complete = self.mentions_many([name], source_id)
+        return hits[name], complete
+
+    def mentions_many(self, names: Iterable[str], source_id: int | None = None) -> tuple[dict[str, list[tuple]], bool]:
+        """``mentions`` for several names in one pass over the files."""
+        names = list(dict.fromkeys(names))
+        needles = [(n, n.encode("utf-8"), re.compile(r"(?<![\w$])" + re.escape(n) + r"(?![\w$])")) for n in names]
+        hits: dict[str, list[tuple]] = {n: [] for n in names}
+        complete = True
+        roots: dict[int | None, str | None] = {}
+        q = (f"SELECT source_id, path, max(kind='module') FROM nodes WHERE path IS NOT NULL AND kind IN "
+             f"({','.join('?' * len(_TEXT_KINDS))}) GROUP BY source_id, path")  # fmt: skip
+        for sid, path, is_code in self.db.execute(q, _TEXT_KINDS).fetchall():
+            if source_id is not None and sid != source_id:
+                continue
+            if sid not in roots:
+                roots[sid] = self.kg.store.source_root(sid)
+            root = roots[sid]
+            full = os.path.join(root, path) if root else None
+            if not full or not os.path.isfile(full):
+                complete = False
+                continue
+            try:
+                if os.path.getsize(full) > _MAX_FILE:
+                    continue
+                data = open(full, "rb").read()
+            except OSError:
+                complete = False
+                continue
+            want = [(n, pat) for n, nb, pat in needles if nb in data]
+            if not want:
+                continue
+            in_str = False  # inside a triple-quoted string (a docstring, nearly always)
+            py = path.endswith(".py")
+            for i, line in enumerate(data.decode("utf-8", "replace").split("\n"), 1):
+                quotes = (line.count('"""') + line.count("'''")) if py else 0
+                for n, pat in want:
+                    if n in line and pat.search(line):
+                        where = "doc" if not is_code else "docstring" if (in_str or quotes) else "code"
+                        hits[n].append((sid, path, i, line.strip(), where))
+                if quotes % 2:
+                    in_str = not in_str
+        for lst in hits.values():
+            lst.sort(key=lambda h: (h[1], h[2]))
+        return hits, complete
+
+    @staticmethod
+    def classify(name: str, text: str) -> str:
+        """What one line does with the name: definition, call, import, mention (used as a value), or one of
+        the look-alikes that are not the symbol at all - keyword (``name=``), attribute (``x.name``), string."""
+        if _COMMENT.match(text):
+            return "comment"
+        if re.search(r"\b(def|fn|func|function|class|struct|trait|interface)\s+" + re.escape(name) + r"\b", text):
+            return "definition"
+        best = None
+        rank = {"call": 0, "mention": 1, "import": 2, "keyword": 3, "attribute": 3, "string": 4}
+        is_import = bool(_IMPORT.search(text)) or bool(re.fullmatch(r"[\w\s,()\\]+", text) and ("," in text or text.endswith(")")))
+        for m in re.finditer(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", text):
+            before, after = text[: m.start()], text[m.end():]
+            quoted = (before.count('"') - before.count('\\"')) % 2 == 1 or (before.count("'") - before.count("\\'")) % 2 == 1
+            if quoted:
+                kind = "string"
+            elif re.match(r"\s*(?:::<[^>]*>)?\(", after):
+                kind = "call"
+            elif is_import:
+                kind = "import"
+            elif re.match(r"\s*=(?!=)", after) and not before.rstrip().endswith("."):
+                kind = "keyword"  # `f(name=..)` or an assignment to a variable of that name
+            elif re.fullmatch(r"[\w\s,*]*", before) and re.match(r"[\w\s,*]*=(?!=)", after):
+                kind = "keyword"  # `a, name, b = ...`
+            elif re.match(r"\s*:(?!:)", after):
+                kind = "keyword"  # a dict key or an annotated field
+            elif before.endswith(".") and not (re.match(r"\s*(?!" + re.escape(name) + r"\b)[A-Za-z_]\w*\s*=\s*[\w.]*\.$", before)
+                                              and not after.strip()):  # fmt: skip
+                kind = "attribute"  # `row.name` - but `alias = module.name` stays a mention
+            else:
+                kind = "mention"
+            if best is None or rank[kind] < rank[best]:
+                best = kind
+        return best or "mention"
+
+    # ---------------------------------------------------------------- callers
+    def callers(self, ref: str, depth: int = 1, min_conf: float = 0.0, tests: bool = True, check: bool = True) -> dict:
+        kg = self.kg
+        target = kg.resolve(ref, kinds=[K.FUNCTION, K.METHOD, K.CLASS, K.INTERFACE]) if isinstance(ref, str) else kg.resolve(ref)
+        types = (E.CALLS, E.INSTANTIATES)
+        seen = {target.id}
+        frontier = {target.id: target}
+        items: list[dict] = []
+        for d in range(1, max(1, min(depth, 4)) + 1):
+            if not frontier:
+                break
+            marks = ",".join("?" * len(frontier))
+            rows = self.db.execute(
+                f"SELECT src, dst, max(confidence), min(line) FROM edges WHERE dst IN ({marks}) AND type IN (?,?) AND confidence>=? "
+                f"GROUP BY src, dst", (*frontier, *types, min_conf)).fetchall()  # fmt: skip
+            nodes = kg.store.nodes({r[0] for r in rows})
+            nxt: dict[int, Node] = {}
+            for src, dst, conf, line in sorted(rows, key=lambda r: (nodes[r[0]].path or "", r[3] or 0) if r[0] in nodes else ("", 0)):
+                n = nodes.get(src)
+                if n is None or (not tests and is_test(n)):
+                    continue
+                if d > 1 and src in seen:
+                    continue
+                items.append({"id": src, "path": n.path, "line": line or n.start_line, "symbol": qual(n), "kind": n.kind,
+                              "confidence": round(conf, 2), "depth": d, "via": qual(frontier[dst]) if d > 1 else None,
+                              "test": is_test(n)})  # fmt: skip
+                if src not in seen and n.kind in (K.FUNCTION, K.METHOD):
+                    nxt[src] = n
+                seen.add(src)
+            frontier = nxt
+        out: dict[str, Any] = {"target": target, "callers": items, "depth": depth}
+        if isinstance(ref, str):
+            out["same_name"] = [x for x in kg._alternatives(ref, target) if "::" in x][:4]
+        if check:
+            first = {it["id"] for it in items if it["depth"] == 1}
+            out["check"] = self._check_calls(target, first, tests)
+            for it in items:
+                if it["depth"] == 1 and it["id"] in out["check"]["lines"]:
+                    it["lines"] = out["check"]["lines"][it["id"]]
+            if depth > 1:  # the same accounting for each function whose callers were followed
+                mids = [it for it in items if it["depth"] == 1 and it["kind"] in (K.FUNCTION, K.METHOD)]
+                nodes = kg.store.nodes({it["id"] for it in mids})
+                hits, complete = self.mentions_many({nodes[it["id"]].name for it in mids if it["id"] in nodes})
+                second = defaultdict(set)
+                for r in self.db.execute(
+                        f"SELECT src, dst FROM edges WHERE type IN ('CALLS','INSTANTIATES') AND dst IN ({','.join('?' * len(mids))})",
+                        [it["id"] for it in mids]) if mids else ():  # fmt: skip
+                    second[r[1]].add(r[0])
+                deep = []
+                for it in mids:
+                    n = nodes.get(it["id"])
+                    if n is None:
+                        continue
+                    c = self._check_calls(n, second[it["id"]], tests, hits[n.name], complete)
+                    deep.append({"symbol": it["symbol"], "path": it["path"], "call_sites": c["call_sites"], "unbound": c["unbound"],
+                                 "elsewhere": c["elsewhere"]})  # fmt: skip
+                out["check_depth2"] = deep
+        return out
+
+    def _shadows(self, enc: int, name: str) -> bool:
+        """Does function ``enc`` have a parameter or local variable called ``name``?"""
+        key = (enc, name)
+        if key not in self._shadow:
+            sig, _doc, body = self.kg.store.text(enc)
+            w = re.escape(name)
+            self._shadow[key] = bool(
+                (sig and re.search(r"[(,]\s*\*{0,2}" + w + r"\s*[:=,)]", sig))
+                or (body and re.search(r"^\s*(?:[\w, ]+,\s*)?" + w + r"\s*(?:,[\w, ]+)?\s*(?::[^=\n]+)?=(?!=)|\bfor\s+[\w, ]*\b" + w + r"\b[\w, ]*\s+in\b|\bas\s+" + w + r"\b",
+                                        body, re.M)))  # fmt: skip
+        return self._shadow[key]
+
+    def _check_calls(self, target: Node, callers: set[int], tests: bool, hits: list[tuple] | None = None,
+                     complete: bool = True) -> dict:  # fmt: skip
+        """Account for every line that contains the target's name: which are calls inside the known callers,
+        which are calls the graph did not link, and what the rest are."""
+        name = target.name
+        if hits is None:
+            hits, complete = self.mentions(name, None)
+        hits = list(hits)
+        # `from m import name as other`: calls are then written `other(` in that file
+        aliases: list[dict] = []
+        for sid, path, line, text, where in list(hits):
+            m = re.search(r"(?<![\w$])" + re.escape(name) + r"\s+as\s+([A-Za-z_]\w*)", text) if where == "code" else None
+            if m and m.group(1) != name:
+                aliases.append({"path": path, "line": line, "alias": m.group(1)})
+                extra, _ = self.mentions(m.group(1), sid)
+                hits += [(s2, p2, l2, t2.replace(m.group(1) + "(", name + "("), w2) for s2, p2, l2, t2, w2 in extra
+                         if p2 == path and l2 != line and re.search(re.escape(m.group(1)) + r"\s*\(", t2)]  # fmt: skip
+        same_name = {r[0] for r in self.db.execute("SELECT id FROM nodes WHERE name=? AND id<>?", (name, target.id))}
+        nodes_cache: dict[int, Node | None] = {}
+
+        def node_at(sid, path, line):
+            enc = self.enclosing(sid, path, line) or self._module_of(sid, path)
+            if enc is not None and enc not in nodes_cache:
+                nodes_cache[enc] = self.kg.store.node(enc)
+            return enc, (nodes_cache.get(enc) if enc is not None else None)
+
+        call_sites = 0
+        lines_by_caller: dict[int, list[int]] = defaultdict(list)
+        unbound: list[dict] = []
+        elsewhere: Counter = Counter()
+        counts: Counter = Counter()
+        listed: list[dict] = []
+        for sid, path, line, text, where in sorted(set(hits), key=lambda h: (h[1], h[2])):
+            kind = self.classify(name, text) if where == "code" else where
+            if kind == "definition":
+                continue
+            enc, en = node_at(sid, path, line)
+            if en is not None and not tests and is_test(en):
+                continue
+            if kind == "mention" and enc is not None and enc != target.id and self._shadows(enc, name):
+                kind = "local"  # a parameter or local variable of that function happens to share the name
+            if kind != "call":
+                counts[kind] += 1
+                if kind == "mention":  # the name used as a value: where an indirect call would start
+                    listed.append({"path": path, "line": line, "symbol": qual(en) if en else "<module>", "text": text[:96]})
+                continue
+            call_sites += 1
+            if enc in callers:
+                lines_by_caller[enc].append(line)
+                continue
+            bound = None
+            if enc is not None and same_name:
+                marks = ",".join("?" * len(same_name))
+                r = self.db.execute(f"SELECT dst FROM edges WHERE src=? AND type IN ('CALLS','INSTANTIATES') AND dst IN ({marks}) LIMIT 1",
+                                    (enc, *same_name)).fetchone()  # fmt: skip
+                bound = r[0] if r else None
+            if bound is not None:
+                b = self.kg.store.node(bound)
+                elsewhere[(b.qname or b.name) if b else "?"] += 1
+            elif enc == target.id:
+                counts["recursive"] += 1
+                call_sites -= 1
+            else:
+                unbound.append({"path": path, "line": line, "symbol": qual(en) if en else "<module>", "text": text[:110]})
+        return {"call_sites": call_sites, "unbound": unbound, "elsewhere": dict(elsewhere), "counts": dict(counts),
+                "mentions": listed, "aliases": aliases, "lines": {k: sorted(set(v)) for k, v in lines_by_caller.items()},
+                "scanned_all_files": complete}  # fmt: skip
+
+    # ------------------------------------------------------------------- refs
+    def refs(self, name: str, limit: int = 300) -> dict:
+        """Every textual occurrence of a name, each with the symbol it is inside and what the graph binds it to."""
+        hits, complete = self.mentions(name, None)
+        defs = {r[0]: r[1] for r in self.db.execute("SELECT id, coalesce(qname, name) FROM nodes WHERE name=?", (name,))}
+        rows = []
+        for sid, path, line, text, where in hits[:limit]:
+            kind = self.classify(name, text) if where == "code" else where
+            enc = self.enclosing(sid, path, line)
+            en = self.kg.store.node(enc) if enc is not None else None
+            bound = None
+            if kind == "call" and defs:
+                src = enc if enc is not None else self._module_of(sid, path)
+                marks = ",".join("?" * len(defs))
+                r = self.db.execute(f"SELECT dst FROM edges WHERE src=? AND dst IN ({marks}) AND type IN ('CALLS','INSTANTIATES')",
+                                    (src, *defs)).fetchall() if src is not None else []  # fmt: skip
+                if len(r) == 1:
+                    bound = defs[r[0][0]]
+            rows.append({"path": path, "line": line, "symbol": qual(en) if en else "<module>", "what": kind, "bound_to": bound,
+                         "text": text[:100]})  # fmt: skip
+        return {"name": name, "total": len(hits), "shown": len(rows), "definitions": sorted(set(defs.values())),
+                "occurrences": rows, "scanned_all_files": complete}  # fmt: skip
+
+    # ------------------------------------------------------------ table users
+    def table_users(self, ref: str, tests: bool = True, check: bool = True) -> dict:
+        kg = self.kg
+        table = kg.resolve(ref, kinds=[K.TABLE])
+        rows = self.db.execute("SELECT src, type, min(line), max(confidence) FROM edges WHERE dst=? AND type IN ('READS','WRITES') "
+                               "GROUP BY src, type", (table.id,)).fetchall()  # fmt: skip
+        nodes = kg.store.nodes({r[0] for r in rows})
+        by: dict[int, dict] = {}
+        for src, etype, line, conf in rows:
+            n = nodes.get(src)
+            if n is None or n.kind not in (*SYMBOL_KINDS, *_TEXT_KINDS) or (not tests and is_test(n)):
+                continue
+            d = by.setdefault(src, {"id": src, "path": n.path, "line": line or n.start_line, "symbol": qual(n), "access": set(),
+                                    "test": is_test(n)})  # fmt: skip
+            d["access"].add("write" if etype == E.WRITES else "read")
+            if line and (d["line"] is None or line < d["line"]):
+                d["line"] = line
+        users = sorted(by.values(), key=lambda d: (d["path"] or "", d["line"] or 0))
+        for d in users:
+            d["access"] = "+".join(sorted(d["access"]))
+        out: dict[str, Any] = {"table": table, "users": users}
+        if check:
+            hits, complete = self.mentions(table.name, None)
+            extra: dict[tuple, dict] = {}
+            for sid, path, line, text, where in hits:
+                if where != "code" or _COMMENT.match(text):
+                    continue
+                enc = self.enclosing(sid, path, line) or self._module_of(sid, path)
+                if enc is None or enc in by:
+                    continue
+                en = kg.store.node(enc)
+                if en is None or (not tests and is_test(en)):
+                    continue
+                sqlish = bool(re.search(r"\b(select|insert|update|delete|from|join|into|table|index)\b", text, re.I))
+                e = extra.setdefault((path, qual(en)), {"path": path, "line": line, "symbol": qual(en), "text": text[:110], "sql": sqlish})
+                e["sql"] = e["sql"] or sqlish
+            out["check"] = {"unlinked": sorted(extra.values(), key=lambda e: (not e["sql"], e["path"], e["line"])),
+                            "scanned_all_files": complete}  # fmt: skip
+        return out
+
+
+# ------------------------------------------------------------------ rendering
+def _head(n: Node) -> str:
+    loc = n.path or ""
+    if n.path and n.start_line:
+        loc += f":{n.start_line}" + (f"-{n.end_line}" if n.end_line and n.end_line != n.start_line else "")
+    return f"{n.qname or n.name}  ({n.kind}" + (f", {loc})" if loc else ")")
+
+
+def _line(it: dict) -> str:
+    lines = ",".join(str(x) for x in it["lines"][:8]) if it.get("lines") else it.get("line")
+    s = f"  {it['path']}:{lines}  {it['symbol']}" if it.get("path") else f"  {it['symbol']}"
+    if it.get("confidence") is not None and it["confidence"] < 0.7:
+        s += f"  (confidence {it['confidence']})"
+    return s
+
+
+def _check_block(name: str, c: dict, what: str = "the direct callers above") -> list[str]:
+    """The accounting of every line that contains the name: what a grep for it would show, already sorted."""
+    k = c["counts"]
+    total = c["call_sites"] + sum(k.values())
+    scope = "indexed code and docs" if c["scanned_all_files"] else "the files on disk (some sources could not be read)"
+    out = [f"text check - all {total} lines containing the word `{name}` in {scope}, accounted for:"]
+    inside = c["call_sites"] - len(c["unbound"]) - sum(c["elsewhere"].values())
+    out.append(f"  {inside} call{'s' if inside != 1 else ''} `{name}(` - every one inside {what}"
+               + (" (all their lines are listed there)" if inside else ""))  # fmt: skip
+    for other, n in sorted(c["elsewhere"].items()):
+        out.append(f"  {n} call{'s' if n != 1 else ''} to a different definition with the same name: {other}")
+    if c["unbound"]:
+        out.append(f"  {len(c['unbound'])} call{'s' if len(c['unbound']) != 1 else ''} NOT linked to this definition by the graph - "
+                   f"look at these:")  # fmt: skip
+        out += [f"    {u['path']}:{u['line']}  {u['symbol']}  | {u['text']}" for u in c["unbound"][:30]]
+        if len(c["unbound"]) > 30:
+            out.append(f"    ... {len(c['unbound']) - 30} more (strata refs {name})")
+    if k.get("import"):
+        al = "; aliased: " + ", ".join(f"{a['path']}:{a['line']} as {a['alias']} (its calls are counted above)" for a in c["aliases"][:4]) \
+            if c["aliases"] else ", none renamed with `as`"  # fmt: skip
+        out.append(f"  {k['import']} import line{'s' if k['import'] != 1 else ''}{al}")
+    if c["mentions"]:
+        n = len(c["mentions"])
+        out.append(f"  {n} use{'s' if n != 1 else ''} as a value, not a call (passed, patched, assigned, compared):")
+        out += [f"    {m['path']}:{m['line']}  {m['symbol']}  | {m['text']}" for m in c["mentions"][:12]]
+        if n > 12:
+            out.append(f"    ... {n - 12} more (strata refs {name})")
+    if k.get("recursive"):
+        out.append(f"  {k['recursive']} recursive call{'s' if k['recursive'] != 1 else ''} inside `{name}` itself")
+    look = [f"{k[x]} {label}" for x, label in (("local", "as a parameter or local variable of that name"),
+                                               ("keyword", f"as a keyword or key (`{name}=`, `{name}:`)"),
+                                               ("attribute", f"as an attribute (`x.{name}`)"), ("string", "inside string literals")) if k.get(x)]  # fmt: skip
+    if look:
+        out.append("  same spelling, not this symbol: " + ", ".join(look))
+    rest = [f"{k[x]} in {label}" for x, label in (("comment", "comments"), ("docstring", "docstrings"), ("doc", "non-code files")) if k.get(x)]
+    if rest:
+        out.append("  " + ", ".join(rest) + " (not code)")
+    if not c["unbound"]:
+        out.append(f"  => a grep for `{name}` returns exactly these lines; nothing is left to look up.")
+    return out
+
+
+def render_callers(d: dict) -> str:
+    t: Node = d["target"]
+    first = [it for it in d["callers"] if it["depth"] == 1]
+    ntest = sum(1 for it in first if it["test"])
+    out = [f"{len(first)} direct caller{'s' if len(first) != 1 else ''} of {_head(t)}" + (f" - {ntest} in tests" if ntest else "")]
+    if d.get("same_name"):
+        out.insert(0, "note: other definitions match that name too (" + ", ".join(u.split(":", 1)[1].replace("::", ":") for u in d["same_name"])
+                   + ") - this answer is for the first; give path/file.py:name to choose.")  # fmt: skip
+    out += [_line(it) for it in first]
+    for depth in sorted({it["depth"] for it in d["callers"]} - {1}):
+        level = [it for it in d["callers"] if it["depth"] == depth]
+        out.append(f"{len(level)} more at {depth} hops (callers of the above)")
+        out += [_line(it) + f"  -> {it['via']}" for it in level]
+    c = d.get("check")
+    if c:
+        out += _check_block(t.name, c)
+    deep = d.get("check_depth2")
+    if deep is not None:
+        clean = [x for x in deep if not x["unbound"]]
+        out.append(f"text check at 2 hops - the same accounting for each of the {len(deep)} direct callers that are functions: "
+                   f"{len(clean)} have no call site outside the list above"
+                   + ("." if len(clean) == len(deep) else ";"))  # fmt: skip
+        for x in deep:
+            if x["unbound"]:
+                out.append(f"  {x['symbol']}: {len(x['unbound'])} of {x['call_sites']} call sites NOT linked - look at these:")
+                out += [f"    {u['path']}:{u['line']}  {u['symbol']}  | {u['text']}" for u in x["unbound"][:8]]
+    return "\n".join(out)
+
+
+def render_refs(d: dict) -> str:
+    out = [f"{d['total']} occurrences of `{d['name']}`" + (f" (showing {d['shown']})" if d["shown"] < d["total"] else "")
+           + (f"; defined as: {', '.join(d['definitions'][:6])}" if d["definitions"] else "; no definition with this name is indexed")]  # fmt: skip
+    for o in d["occurrences"]:
+        what = o["what"] + (f" -> {o['bound_to']}" if o["bound_to"] else "")
+        out.append(f"  {o['path']}:{o['line']}  {o['symbol']}  [{what}]  | {o['text']}")
+    if not d["scanned_all_files"]:
+        out.append("(some sources are not on disk; their files were not scanned)")
+    return "\n".join(out)
+
+
+def render_where(rows: list[dict]) -> str:
+    return "\n".join(f"{r['at']}  {r['error']}" if "error" in r else
+                     f"{r['at']}  {r['symbol']}  ({r['kind']}" + (f", lines {r['span']})" if r.get("span") else ")") for r in rows)  # fmt: skip
+
+
+def render_table_users(d: dict) -> str:
+    t: Node = d["table"]
+    us = d["users"]
+    out = [f"{len(us)} function{'s' if len(us) != 1 else ''} with SQL on table {t.name}"
+           + (f" - {sum(1 for u in us if u['test'])} in tests" if any(u["test"] for u in us) else "")]  # fmt: skip
+    out += [f"  {u['path']}:{u['line']}  {u['symbol']}  [{u['access']}]" for u in us]
+    c = d.get("check")
+    if c:
+        if not c["unlinked"]:
+            out.append(f"text check: no other function mentions `{t.name}` in code.")
+        else:
+            out.append(f"text check: {len(c['unlinked'])} more place{'s' if len(c['unlinked']) != 1 else ''} mention `{t.name}` "
+                       f"in code without a parsed statement (SQL built at run time, or a string a test compares):")  # fmt: skip
+            out += [f"  {u['path']}:{u['line']}  {u['symbol']}  | {u['text']}" for u in c["unlinked"][:30]]
+    return "\n".join(out)
+
+
+def render_neighbors(d: dict, kg: "Strata") -> str:
+    """Compact form of ``Strata.neighbors``: one line per neighbour."""
+    node = d["node"]
+    out = [f"{node.get('qname') or node['name']}  ({node['kind']}" + (f", {node['loc']})" if node.get("loc") else ")")]
+    for group, g in d["groups"].items():
+        out.append(f"{group} ({g['total']}" + (f", showing {len(g['items'])})" if len(g["items"]) < g["total"] else ")"))
+        for it in g["items"]:
+            out.append(_brief_line(it))
+    if len(out) == 1:
+        out.append("(no relationships of the requested kind)")
+    return "\n".join(out)
+
+
+def _brief_line(it: dict) -> str:
+    uid = it.get("uid", "")
+    sym = re.sub(r"#\d+$", "", uid.split("::", 1)[1]) if "::" in uid else (it.get("qname") or it.get("name") or uid)
+    loc = it.get("loc")
+    if loc:
+        path = loc.split(":", 1)[0]
+        line = it.get("at_line") or (loc.split(":", 1)[1].split("-")[0] if ":" in loc else "")
+        s = f"  {path}:{line}  {sym}" if line else f"  {path}  {sym}"
+    else:
+        s = f"  {it.get('kind', '')} {sym}"
+    if it.get("confidence") is not None and it["confidence"] < 0.7:
+        s += f"  (confidence {it['confidence']})"
+    return s
+
+
+def render_traverse(d: dict) -> str:
+    start = d["start"]
+    out = [f"{d['total']} reached from {start.get('qname') or start['name']} ({d['direction']})"
+           + (" - truncated" if d.get("truncated") else "")]  # fmt: skip
+    cur = None
+    for it in d["items"]:
+        if it.get("depth") != cur:
+            cur = it.get("depth")
+            out.append(f"depth {cur}:")
+        out.append(_brief_line(it))
+    return "\n".join(out)

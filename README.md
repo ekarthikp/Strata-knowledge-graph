@@ -95,6 +95,10 @@ claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 ## CLI and Python
 
 ```bash
+strata callers src/intake.py:upload_meta --depth 2  # who calls it: one line per caller, then a text check
+strata refs upload_meta                            # every occurrence, attributed to its function (grep, labelled)
+strata where api/jobs.py:263 tests/test_x.py:44    # which function each line is inside
+strata users document_jobs                         # functions whose SQL touches a table
 strata search "where are sessions signed"
 strata show Flask.wsgi_app
 strata traverse flask.app.Flask.wsgi_app -t CALLS --depth 3
@@ -108,6 +112,30 @@ strata eval                                       # localisation benchmark over 
 strata query 'MATCH (c:class)-[:INHERITS*1..6]->(b {name:"Field"}) RETURN count(DISTINCT c)'
 strata export --format neo4j-csv -o out/          # also jsonl, graphml
 ```
+
+`callers`, `refs`, `where` and `users` exist because of how models were seen to work without them: finding a name is one cheap `rg`, but turning each hit into "which function is this inside" meant dumping every `def` line of every file, and they re-ran grep after asking the graph because nothing said whether its list was complete. These commands answer in one line per result and end with a check of the graph's answer against the source text:
+
+```
+7 direct callers of api.jobs.recover_if_abandoned  (function, api/jobs.py:309-388) - 6 in tests
+  api/routers/documents.py:587  job_status
+  tests/unit/test_document_jobs.py:187  RecoveryTests.recover
+  ...
+text check: 7 call sites of `recover_if_abandoned(` in the code of the indexed files; none is outside the direct callers above.
+other mentions, not calls: 1 mention  (list them: strata refs recover_if_abandoned)
+```
+
+Measured with models as the agent, on a 56k-line private Python code base committed after their training cut-offs, twelve fresh structure questions per run (callers, callers of callers, functions that touch a table), reference answers from Python's own parser:
+
+| Agent | fully correct | tool output read per question | commands per question |
+|---|---|---|---|
+| Sonnet, grep / sed / awk only | 11 / 12 | ~4,200 tokens | 5.1 |
+| Sonnet with these commands | 12 / 12 | ~580 tokens | 2.3 |
+| Opus, grep only | 12 / 12 | ~3,500 tokens | 5.2 |
+| Opus with these commands | 12 / 12 | ~1,000 - 1,200 tokens | 3.5 - 4.5 |
+| Fable, grep only | 12 / 12 | ~1,600 tokens | 5.3 |
+| Fable with these commands | 12 / 12 | ~1,070 tokens | 4.2 |
+
+What this does and does not show. The saving is large for the model that trusts the answer (Sonnet answered 10 of 12 from one command) and smaller for the stronger ones, which still re-read part of the evidence on most questions; showing the whole accounting in the output, rather than a verdict, moved Opus from never answering from the graph alone to doing so on 3 of 12. Accuracy was already at the ceiling without the graph for Opus and Fable. One run per arm, one repository, and only the question shapes these commands were built for: nothing here measures open-ended work such as debugging. Before these commands existed, with JSON-only `neighbors` / `traverse`, the same models used the graph on 1 (Sonnet) and 9 (Opus) of 12 questions and saved nothing. The check also does real work: on two questions the graph had missed calls on receivers built by a helper or by `__new__`; the check listed them as not linked, and the agents read exactly those lines and got the full answer.
 
 ```python
 from strata.api import Strata

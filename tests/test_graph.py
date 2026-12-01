@@ -512,3 +512,93 @@ def test_joinability_uses_containment_not_jaccard():
     assert Linker._overlap(small, big) > 0.9                      # Jaccard would be 0.33
     disjoint = {"sketch": list(range(1000, 1020)), "sketch_n": 20}
     assert Linker._overlap(small, disjoint) == 0.0
+
+
+def test_python_import_spelled_from_the_repository_root(tmp_path):
+    """`src/` without `__init__.py`: `from src.util import f` must bind to src/util.py, not to an external."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "util.py").write_text("def helper():\n    return 1\n")
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "__init__.py").write_text("")
+    (tmp_path / "api" / "route.py").write_text(
+        "from src.util import helper\nfrom src import util\n\ndef a():\n    return helper()\n\ndef b():\n    return util.helper()\n")
+    from strata.api import Strata
+
+    kg = Strata(str(tmp_path / "g.db"))
+    kg.index(str(tmp_path), name="r", history=False)
+    rows = kg.store.db.execute(
+        "SELECT a.name, b.uid FROM edges e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst WHERE e.type='CALLS'").fetchall()
+    assert {(n, u.split(":", 1)[1]) for n, u in rows} == {("a", "src/util.py::helper"), ("b", "src/util.py::helper")}
+    kg.close()
+
+
+def _mini(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "util.py").write_text(
+        "def helper(x):\n    return x\n\n\ndef other():\n    return helper(1)\n")
+    (tmp_path / "src" / "twin.py").write_text("def helper(x):\n    return -x\n\n\ndef local():\n    return helper(2)\n")
+    (tmp_path / "src" / "db.py").write_text(
+        'def migrate(cur):\n    cur.execute("ALTER TABLE orders ADD COLUMN note TEXT")\n\n\n'
+        'def read(cur):\n    return cur.execute("SELECT id FROM orders WHERE id = 1")\n\n\n'
+        'def dynamic(cur, t="orders"):\n    """Touches orders by a name built at run time."""\n    cur.execute("TRUNC" + "ATE " + t)\n')
+    (tmp_path / "app.py").write_text(
+        "from src.util import helper\nimport src.util as u\n\n\ndef a():\n    return helper(1)\n\n\n"
+        "def b():\n    f = getattr(u, 'helper')\n    return f(2)\n\n\ndef c():\n    '''helper(3) in a docstring is not a call.'''\n"
+        "    return [helper(i) for i in range(2)]\n")
+    (tmp_path / "NOTES.md").write_text("Call helper(1) before anything else.\n")
+    from strata.api import Strata
+
+    kg = Strata(str(tmp_path / "g.db"))
+    kg.index(str(tmp_path), name="r", history=False)
+    return kg
+
+
+def test_callers_one_line_each_with_a_text_check(tmp_path):
+    from strata import structure
+
+    kg = _mini(tmp_path)
+    for ref in ("src.util.helper", "src/util.py:helper", "util.helper"):  # the spellings an agent tries
+        d = kg.callers(ref)
+        assert d["target"].path == "src/util.py"
+        assert {(c["path"], c["symbol"]) for c in d["callers"]} == {("src/util.py", "other"), ("app.py", "a"), ("app.py", "c")}
+    chk = d["check"]
+    assert chk["unbound"] == [] and chk["elsewhere"] == {"twin.helper": 1}  # twin.py's own helper is not ours
+    assert chk["counts"].get("doc") == 1 and chk["counts"].get("docstring") == 1 and chk["counts"].get("import") == 1
+    assert [m["symbol"] for m in chk["mentions"]] == []  # getattr(u, 'helper') is a string, counted not listed
+    text = structure.render_callers(d)
+    assert "app.py:6  a" in text and "app.py:16  c" in text
+    assert "3 calls `helper(` - every one inside the direct callers above" in text
+    assert "1 call to a different definition with the same name: twin.helper" in text
+    assert "nothing is left to look up" in text and len(text) < 900
+    two = kg.callers("src/util.py:other", depth=2)
+    assert two["callers"] == []
+    kg.close()
+
+
+def test_refs_where_and_table_users(tmp_path):
+    from strata import structure
+
+    kg = _mini(tmp_path)
+    r = kg.refs("helper")
+    by = {(o["path"], o["line"]): o for o in r["occurrences"]}
+    assert by[("app.py", 6)]["symbol"] == "a" and by[("app.py", 6)]["bound_to"] == "util.helper"
+    assert by[("src/twin.py", 6)]["bound_to"] == "twin.helper"
+    assert by[("app.py", 1)]["what"] == "import" and by[("NOTES.md", 1)]["what"] == "doc"
+    assert kg.where("app.py:11", "src/db.py:2")[0]["symbol"] == "b"
+    t = kg.table_users("orders")
+    assert {(u["symbol"], u["access"]) for u in t["users"]} == {("migrate", "write"), ("read", "read")}  # ALTER is a write
+    assert [u["symbol"] for u in t["check"]["unlinked"]] == ["dynamic"]  # built at run time: listed, not linked
+    assert "dynamic" in structure.render_table_users(t)
+    kg.close()
+
+
+def test_cli_answers_a_miss_on_stdout(tmp_path, capsys):
+    from strata.cli import main
+
+    kg = _mini(tmp_path)
+    kg.close()
+    assert main(["--db", str(tmp_path / "g.db"), "callers", "helpr"]) == 1
+    assert "not found" in capsys.readouterr().out
+    assert main(["--db", str(tmp_path / "g.db"), "neighbors", "src/util.py:helper", "--dir", "in", "-t", "CALLS"]) == 0
+    out = capsys.readouterr().out
+    assert "CALLS in (3)" in out and "app.py:6  a" in out and "{" not in out

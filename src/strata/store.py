@@ -16,6 +16,7 @@ Design points
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -379,11 +380,25 @@ class Store:
         add(self.db.execute(sel + "uid=?", (ref,)), 0)
         if not found:
             add(self.db.execute(sel + "qname=? LIMIT 200", (ref,)), 1)
+        # `src/intake.py:upload_meta`, `src/intake.py::Class.method` - a path, then the symbol inside it
+        pm = re.match(r"^(?:\./)?([^:\s]+\.\w+):{1,2}([A-Za-z_$][\w$.]*)$", ref)
+        if not found and pm:
+            add(self.db.execute(sel + "(path=? OR path LIKE ?) AND (uid LIKE ? OR uid LIKE ?) LIMIT 50",
+                                (pm.group(1), "%/" + pm.group(1), "%::" + pm.group(2), "%." + pm.group(2))), 1)  # fmt: skip
         last = ref.replace("::", ".").rsplit(".", 1)[-1]
         if not found and last != ref:
             norm = ref.replace("::", ".")
             add(self.db.execute(sel + "name=? AND (qname LIKE ? OR uid LIKE ?) LIMIT 200",
                                 (last, "%." + norm, "%" + ref)), 2)  # fmt: skip
+        if not found and last != ref and "/" not in ref:
+            # `src.intake.upload_meta` for a symbol filed as `intake.upload_meta` (the name spelled from the
+            # repository root, or with a package prefix the index does not use): drop leading segments.
+            parts = ref.replace("::", ".").split(".")
+            for k in range(1, len(parts) - 1):
+                tail = ".".join(parts[k:])
+                add(self.db.execute(sel + "name=? AND (qname=? OR qname LIKE ?) LIMIT 50", (last, tail, "%." + tail)), 2)
+                if found:
+                    break
         if not found:
             add(self.db.execute(sel + "name=? LIMIT 400", (ref,)), 3)
         if not found and ("/" in ref or "." in ref):

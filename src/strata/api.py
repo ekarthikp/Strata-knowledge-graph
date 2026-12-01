@@ -77,6 +77,7 @@ class Strata:
         from .pipeline import Indexer
 
         ix = Indexer(self.store, workers=workers, options=options, log=log)
+        self._structure = None
         reports = [ix.index(u, finalize=False, **kw) for u in uris]
         fin = ix.finalize()
         for r in reports:
@@ -94,9 +95,11 @@ class Strata:
             return n
         cands = self.store.lookup(ref, expand_kinds(kinds))
         if not cands:
-            hits = self.searcher.search(ref, kinds=kinds, limit=5)
-            sug = "; ".join(h.node.uid for h in hits)
-            raise NotFound(f"nothing matches {ref!r}." + (f" Closest: {sug}" if sug else ""))
+            last = ref.replace("::", ".").replace(":", ".").rsplit(".", 1)[-1]
+            hits = self.searcher.search(last if last != ref else ref, kinds=kinds, limit=5)
+            sug = "; ".join(f"{h.node.qname or h.node.name} [{h.node.path}:{h.node.start_line}]" if h.node.path
+                            else (h.node.qname or h.node.name) for h in hits)  # fmt: skip
+            raise NotFound(f"nothing matches {ref!r}." + (f" Did you mean: {sug}" if sug else " Try: strata search <words>"))
         if len(cands) > 1:
             g = self.graph
             rank = g.rank()
@@ -166,6 +169,31 @@ class Strata:
         if alt:
             d["other_matches"] = alt
         return d
+
+    # -------------------------------------------------- answers with a text check
+    @property
+    def structure(self):
+        from .structure import Structure
+
+        if getattr(self, "_structure", None) is None:
+            self._structure = Structure(self)
+        return self._structure
+
+    def callers(self, ref: str, depth: int = 1, min_conf: float = 0.0, tests: bool = True, check: bool = True) -> dict:
+        """Who calls ``ref`` (to ``depth`` hops), plus a scan of the source text for call sites the graph did not bind."""
+        return self.structure.callers(ref, depth, min_conf, tests, check)
+
+    def refs(self, name: str, limit: int = 300) -> dict:
+        """Every textual occurrence of ``name`` with the symbol it sits in: grep, already attributed."""
+        return self.structure.refs(name, limit)
+
+    def where(self, *locations: str) -> list[dict]:
+        """The function / method / class each ``path:line`` is inside."""
+        return self.structure.where(locations)
+
+    def table_users(self, table: str, tests: bool = True, check: bool = True) -> dict:
+        """Functions whose SQL reads or writes ``table``, plus other places that mention it."""
+        return self.structure.table_users(table, tests, check)
 
     def neighbors(self, ref: str | int | Node, types: Iterable[str] | None = None, direction: str = "both",
                   limit: int = 25, min_conf: float = 0.0) -> dict:  # fmt: skip
@@ -727,6 +755,7 @@ class Strata:
         from .pipeline import Indexer
 
         ix = Indexer(self.store, log=log)
+        self._structure = None
         reports = []
         for src in self.store.sources():
             if src["kind"] in ("git", "dir") and src["root"] and os.path.isdir(src["root"]):
