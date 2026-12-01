@@ -665,7 +665,8 @@ def extract_manifest(ctx: FileCtx) -> Extraction:
     ex = Extraction(extractor="manifest")
     text = ctx.read_text(limit=2_000_000)
     n = ctx.name
-    ex.node(ctx.uid, K.FILE, n, ctx.relpath, ctx.relpath, 1, text.count("\n") + 1, "manifest", {"manifest": True},
+    mprops: dict[str, Any] = {"manifest": True}
+    ex.node(ctx.uid, K.FILE, n, ctx.relpath, ctx.relpath, 1, text.count("\n") + 1, "manifest", mprops,
             body=text[:6000])  # fmt: skip
     deps: dict[str, Any] = {}
     eco = "pypi"
@@ -689,6 +690,20 @@ def extract_manifest(ctx: FileCtx) -> Extraction:
             deps.update({k: v for k, v in poetry.items() if k != "python"})
         elif n == "Cargo.toml":
             eco = "cargo"
+            # crate name and source root: what `use other_crate::..` in a workspace resolves against
+            pm = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', text, re.M | re.S)
+            lm = re.search(r"^\[lib\]([^\[]*)", text, re.M | re.S)
+            lname = re.search(r'^name\s*=\s*"([^"]+)"', lm.group(1), re.M) if lm else None
+            lpath = re.search(r'^path\s*=\s*"([^"]+)"', lm.group(1), re.M) if lm else None
+            if pm or lname:
+                mprops["crate"] = (lname.group(1) if lname else pm.group(1)).replace("-", "_")
+                mprops["crate_src"] = lpath.group(1).rsplit("/", 1)[0] if lpath and "/" in lpath.group(1) else "src"
+                # `[[bin]] path = "crates/core/main.rs"`: a second module tree rooted elsewhere
+                bins = {m.group(1).rsplit("/", 1)[0] for sec in re.findall(r"^\[\[bin\]\]([^\[]*)", text, re.M | re.S)
+                        for m in [re.search(r'^path\s*=\s*"([^"]+/[^"/]+\.rs)"', sec, re.M)] if m}  # fmt: skip
+                bins.discard(mprops["crate_src"])
+                if bins:
+                    mprops["crate_roots"] = sorted(bins)
             d = _toml(text)
             deps.update(d.get("dependencies", {}) or {})
             deps.update(d.get("dev-dependencies", {}) or {})

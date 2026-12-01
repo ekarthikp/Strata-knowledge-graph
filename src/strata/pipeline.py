@@ -51,7 +51,7 @@ DB_SCHEMES = {
 FS_SCHEMES = {"s3", "s3a", "gs", "gcs", "abfs", "abfss", "az", "adl", "hdfs", "webhdfs", "memory", "ftp", "sftp",
               "oss", "r2", "smb"}  # fmt: skip
 #: Bump when extractor output changes so existing graphs re-extract on the next run.
-EXTRACT_VERSION = "3"
+EXTRACT_VERSION = "7"
 HASH_LIMIT = 64 * 1024 * 1024
 MAX_TEXT_BYTES = 5 * 1024 * 1024
 _TEXT_KEYS = {"python", "treesitter", "markdown", "rst", "text", "html", "notebook", "sql", "config", "manifest"}
@@ -113,7 +113,10 @@ class Indexer:
     # ----------------------------------------------------------------- entry
     def index(self, uri: str, name: str | None = None, history: bool = True, max_commits: int = 2000,
               ref: str | None = None, depth: int | None = None, include: Iterable[str] | None = None,
-              exclude: Iterable[str] | None = None, gitignore: bool = True, finalize: bool = True) -> dict[str, Any]:  # fmt: skip
+              exclude: Iterable[str] | None = None, gitignore: bool = True, finalize: bool = True,
+              scip: str | None = None) -> dict[str, Any]:  # fmt: skip
+        """``scip``: path to a SCIP index for this source (``index.scip`` in the
+        source root is picked up automatically)."""
         t0 = time.time()
         scheme = _scheme(uri)
         if scheme in DB_SCHEMES:
@@ -138,12 +141,36 @@ class Indexer:
                 rep = self._index_tree(path, name or os.path.basename(path.rstrip("/")) or "root", kind, path,
                                        history=history, max_commits=max_commits, include=include, exclude=exclude,
                                        gitignore=gitignore)  # fmt: skip
-        if rep["indexed"] or rep["removed"] or rep.get("history"):
+        self._load_scip(rep, scip)
+        if rep["indexed"] or rep["removed"] or rep.get("history") or rep.get("scip"):
             self.dirty = True
         if finalize:
             rep["finalize"] = self.finalize()
         rep["seconds"] = round(time.time() - t0, 2)
         return rep
+
+    def _load_scip(self, rep: dict[str, Any], scip_path: str | None) -> None:
+        from . import scip as scip_mod
+
+        row = self.store.db.execute("SELECT id, root FROM sources WHERE name=?", (rep["source"],)).fetchone()
+        if not row:
+            return
+        sid, root = row
+        if scip_path is None and root and os.path.isfile(os.path.join(root, "index.scip")):
+            scip_path = os.path.join(root, "index.scip")
+        if scip_path is None:
+            return
+        if not os.path.isfile(scip_path):
+            raise FileNotFoundError(f"SCIP index not found: {scip_path}")
+        with open(scip_path, "rb") as f:
+            sha = hashlib.sha1(f.read()).hexdigest()
+        key = f"scip:{sid}"
+        if self.store.meta_get(key) == sha:
+            return
+        info = scip_mod.load(self.store, sid, scip_path, root=root if root and os.path.isdir(root) else None)
+        self.store.meta_set(key, sha)
+        rep["scip"] = {k: v for k, v in info.items() if k != "sha"}
+        self.log(f"  SCIP: {info['references']} references, {info['definitions']} definitions")
 
     # ------------------------------------------------------------- listing
     def _list_local(self, root: str, gitignore: bool, only: list[str] | None) -> list[tuple[str, int, int]]:

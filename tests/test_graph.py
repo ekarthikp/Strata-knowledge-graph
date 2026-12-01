@@ -394,3 +394,121 @@ def test_every_edge_has_valid_confidence_and_origin(kg):
     dangling = kg.store.db.execute(
         "SELECT count(*) FROM edges WHERE src NOT IN (SELECT id FROM nodes) OR dst NOT IN (SELECT id FROM nodes)").fetchone()[0]
     assert dangling == 0
+
+
+# --------------------------------------------------- research-driven additions
+def _pb_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _pb(num: int, value) -> bytes:
+    if isinstance(value, int):
+        return _pb_varint(num << 3) + _pb_varint(value)
+    data = value.encode() if isinstance(value, str) else value
+    return _pb_varint(num << 3 | 2) + _pb_varint(len(data)) + data
+
+
+def _occ(line: int, c0: int, c1: int, symbol: str, definition: bool = False) -> bytes:
+    rng = b"".join(_pb_varint(x) for x in (line, c0, c1))
+    return _pb(2, _pb(1, rng) + _pb(2, symbol) + (_pb(3, 1) if definition else b""))
+
+
+def test_scip_index_overrides_heuristics(tmp_path):
+    """A compiler index decides what a reference points at; Strata keeps the edge typing."""
+    from strata import scip
+
+    repo = tmp_path / "repo"
+    w = lambda rel, text: ((repo / rel).parent.mkdir(parents=True, exist_ok=True), (repo / rel).write_text(text))
+    w("src/a.ts", "export function save(x: number) { return x; }\nexport function load() { return 1; }\n")
+    w("src/b.ts", "export function save(x: string) { return x; }\n")
+    # `store.save(1)`: receiver is untyped, two functions are called save -> heuristics must not guess
+    w("src/main.ts", "import { readFile } from 'node:fs';\ndeclare const store: any;\n"
+                     "export function run() {\n  store.save(1);\n  readFile('x');\n}\n")
+    sym_b = "scip-typescript npm demo 1.0.0 src/`b.ts`/save()."
+    sym_fs = "scip-typescript npm @types/node 20.0.0 `fs.d.ts`/`\"node:fs\"`/readFile()."
+    doc_b = _pb(1, "src/b.ts") + _occ(0, 16, 20, sym_b, definition=True)
+    doc_main = _pb(1, "src/main.ts") + _occ(3, 8, 12, sym_b) + _occ(4, 2, 10, sym_fs)
+    (repo / "index.scip").write_bytes(_pb(2, doc_b) + _pb(2, doc_main))
+
+    kg = Strata(str(tmp_path / "g.db"))
+    rep = kg.index(str(repo), name="demo", history=False)[0]  # index.scip is detected automatically
+    assert rep["scip"]["references"] == 2 and rep["finalize"]["resolve"]["oracle_resolved"] == 2
+    rows = kg.query('MATCH (f {name:"run"})-[r:CALLS]->(g) RETURN g.uid, r.confidence ORDER BY g.uid')["rows"]
+    assert rows == [["demo:src/b.ts::save", 1.0], ["ext:@types/node.node:fs.readFile", 1.0]]
+    assert scip.parse_symbol(sym_fs) == ("@types/node", "20.0.0", ["fs.d.ts", '"node:fs"', "readFile"])
+    # without the index the ambiguous call is left unbound rather than guessed
+    kg2 = Strata(str(tmp_path / "g2.db"))
+    (repo / "index.scip").unlink()
+    kg2.index(str(repo), name="demo", history=False)
+    rows = kg2.query('MATCH (f {name:"run"})-[:CALLS]->(g) RETURN g.uid')["rows"]
+    assert rows == [["ext:node:fs.readFile"]]  # external through the import binding, nothing invented for save()
+    kg.close()
+    kg2.close()
+
+
+def test_external_import_binding_is_never_bound_in_repo(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/local.ts").write_text("export function once(x: any) { return x; }\n")
+    (repo / "src/use.ts").write_text("import { once } from 'node:events';\nimport './local';\n"
+                                     "export function go(e: any) { return once(e); }\n")
+    kg = Strata(str(tmp_path / "g.db"))
+    kg.index(str(repo), name="r", history=False)
+    assert kg.query('MATCH (f {name:"go"})-[:CALLS]->(g) RETURN g.uid')["rows"] == [["ext:node:events.once"]]
+    kg.close()
+
+
+def test_locate_ranks_files_for_a_task(kg):
+    res = kg.locate("rebuild the daily revenue aggregate from orders")
+    assert res[0]["path"] == "src/shop/etl.py" and res[0]["symbols"][0]["name"] == "build_daily_revenue"
+    assert all("tests/" not in r["path"] for r in res)
+    # the identifier named in the task wins even when the rest of the text points elsewhere
+    assert kg.locate("orders table is wrong after make_service changed")[0]["path"] == "src/shop/api.py"
+
+
+def test_localization_benchmark_runs_on_history(kg):
+    from strata.evals import commit_cases, localization_eval
+
+    cases = commit_cases(kg, min_words=3)
+    assert cases and all(gold <= {"src/shop/api.py", "src/shop/etl.py"} for _q, gold in cases)
+    res = localization_eval(kg, modes=("bm25", "graph"), limit=10)
+    assert res["cases"] == len(cases) and 0.0 <= res["graph"]["hit@10"] <= 1.0 and "mrr" in res["bm25"]
+
+
+def test_architecture_components(kg):
+    arch = kg.architecture()
+    by_file = {f: c["label"] for c in arch["components"] for f in c["main_files"]}
+    # the python package, the TypeScript client and the Go service are separate components
+    assert by_file["src/shop/api.py"] == by_file["src/shop/base.py"]  # tied by inheritance and calls
+    assert by_file["web/src/client.ts"] == by_file["web/src/http.ts"]
+    assert by_file["web/src/client.ts"] != by_file["src/shop/api.py"]
+    assert all(0.0 <= c["cohesion"] <= 1.0 and c["keywords"] for c in arch["components"])
+
+
+def test_louvain_recovers_planted_communities():
+    from strata.components import louvain
+
+    edges = {}
+    for base in (0, 5):  # two 5-cliques joined by one weak edge
+        for i in range(base, base + 5):
+            for j in range(i + 1, base + 5):
+                edges[(i, j)] = 1.0
+    edges[(4, 5)] = 0.1
+    com = louvain(10, edges)
+    assert len(set(com[:5])) == 1 and len(set(com[5:])) == 1 and com[0] != com[9]
+
+
+def test_joinability_uses_containment_not_jaccard():
+    from strata.link import Linker
+
+    small = {"sketch": list(range(0, 20)), "sketch_n": 20}        # 20 ids ...
+    big = {"sketch": list(range(0, 48)), "sketch_n": 60}          # ... all present among 60
+    assert Linker._overlap(small, big) > 0.9                      # Jaccard would be 0.33
+    disjoint = {"sketch": list(range(1000, 1020)), "sketch_n": 20}
+    assert Linker._overlap(small, disjoint) == 0.0

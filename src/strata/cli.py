@@ -41,6 +41,8 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--no-vectors", action="store_true", help="skip the embedding pass")
     a.add_argument("--embedder", help="hash (default), st:<sentence-transformers model>, or module:function")
     a.add_argument("--sql-dialect", help="sqlglot dialect for .sql files (postgres, bigquery, snowflake, ...)")
+    a.add_argument("--scip", help="SCIP index for this source: compiler-grade resolution (index.scip in the "
+                                  "source root is detected automatically)")
     a.add_argument("-q", "--quiet", action="store_true")
 
     sub.add_parser("refresh", help="incrementally re-index all local sources")
@@ -87,6 +89,19 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--seed", action="append")
     a.add_argument("--tests", action="store_true")
 
+    a = sub.add_parser("locate", help="rank the files most relevant to an issue or task description")
+    a.add_argument("query")
+    a.add_argument("-n", "--limit", type=int, default=10)
+    a.add_argument("--mode", choices=["bm25", "hybrid", "graph"], default="graph")
+    a.add_argument("--tests", action="store_true")
+
+    a = sub.add_parser("architecture", help="components of the code base and their dependencies")
+    a.add_argument("-n", "--top", type=int, default=12)
+
+    a = sub.add_parser("eval", help="commit-replay localisation benchmark over the indexed git history")
+    a.add_argument("--source")
+    a.add_argument("--limit", type=int, default=400)
+
     a = sub.add_parser("query", help="run a Cypher-subset query")
     a.add_argument("cypher")
     a.add_argument("--min-conf", type=float, default=0.0)
@@ -131,7 +146,8 @@ def main(argv: list[str] | None = None) -> int:
             reps = kg.index(*args.uris, log=log, workers=args.workers, options=options,
                             name=args.name if len(args.uris) == 1 else None, history=not args.no_history,
                             max_commits=args.max_commits, ref=args.ref, depth=args.depth, include=args.include,
-                            exclude=args.exclude, gitignore=not args.no_gitignore)  # fmt: skip
+                            exclude=args.exclude, gitignore=not args.no_gitignore,
+                            **({"scip": args.scip} if args.scip else {}))  # fmt: skip
             st = kg.stats()
             for r in reps:
                 print(f"{r['source']}: {r['indexed']} indexed, {r['unchanged']} unchanged, {r['removed']} removed, "
@@ -162,6 +178,16 @@ def main(argv: list[str] | None = None) -> int:
             _print(kg.impact(args.ref, args.depth, args.min_conf))
         elif args.cmd == "context":
             print(kg.context(args.task, args.budget, args.seed, include_tests=args.tests)["text"])
+        elif args.cmd == "locate":
+            for r in kg.locate(args.query, args.limit, mode=args.mode, include_tests=args.tests):
+                syms = ", ".join(x["name"] for x in r["symbols"][:3])
+                print(f"{r['score']:.3f}  {r['path']}" + (f"   ({syms})" if syms else ""))
+        elif args.cmd == "architecture":
+            _print(kg.architecture(args.top))
+        elif args.cmd == "eval":
+            from .evals import localization_eval
+
+            _print(localization_eval(kg, args.source, limit=args.limit))
         elif args.cmd == "query":
             res = kg.query(args.cypher, args.limit, args.min_conf)
             print("\t".join(res["columns"]))

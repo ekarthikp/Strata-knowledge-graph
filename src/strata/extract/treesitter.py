@@ -83,6 +83,35 @@ _TS_FALLBACK_TAGS = """
 """
 
 
+# Rust definitions and references. Grammar packs ship tag queries of very different coverage
+# (older ones have no fields, constants or `Type::f()` calls), so Strata carries its own.
+_RUST_TAGS = """
+(block [(const_item name: (identifier) @ignore) (static_item name: (identifier) @ignore)])
+(struct_item name: (type_identifier) @name) @definition.class
+(union_item name: (type_identifier) @name) @definition.class
+(enum_item name: (type_identifier) @name) @definition.enum
+(enum_variant name: (identifier) @name) @definition.constant
+(field_declaration name: (field_identifier) @name) @definition.field
+(type_item name: (type_identifier) @name) @definition.type
+(const_item name: (identifier) @name) @definition.constant
+(static_item name: (identifier) @name) @definition.variable
+(impl_item body: (declaration_list (function_item name: (identifier) @name) @definition.method))
+(trait_item body: (declaration_list
+  [(function_item name: (identifier) @name) (function_signature_item name: (identifier) @name)] @definition.method))
+[(function_item name: (identifier) @name) (function_signature_item name: (identifier) @name)] @definition.function
+(trait_item name: (type_identifier) @name) @definition.interface
+(mod_item name: (identifier) @name) @definition.module
+(macro_definition name: (identifier) @name) @definition.macro
+(call_expression function: [(identifier) @name (field_expression field: (field_identifier) @name)
+                            (scoped_identifier name: (identifier) @name)]) @reference.call
+(macro_invocation macro: [(identifier) @name (scoped_identifier name: (identifier) @name)]) @reference.macro
+(impl_item trait: [(type_identifier) @name (scoped_type_identifier name: (type_identifier) @name)
+                   (generic_type type: (type_identifier) @name)]) @reference.implementation
+(impl_item type: [(type_identifier) @name (scoped_type_identifier name: (type_identifier) @name)
+                  (generic_type type: (type_identifier) @name)] !trait) @reference.implementation
+"""
+
+
 @lru_cache(maxsize=None)
 def _load(lang: str):
     import tree_sitter as ts
@@ -94,6 +123,11 @@ def _load(lang: str):
     if lang in ("typescript", "tsx") and (not q or "function_declaration" not in q):
         q = _TS_FALLBACK_TAGS  # older grammar packs ship only the TS-specific additions
     query = None
+    if lang == "rust":
+        try:
+            return parser, ts.Query(language, _RUST_TAGS), ts
+        except Exception:
+            pass  # a grammar too old for this query: fall back to whatever the pack ships
     if q:
         try:
             query = ts.Query(language, q)
@@ -167,23 +201,252 @@ def _jvm_imports(text: str):
                 yield f"{m.group(1)}.{a[0]}", {a[-1]: a[0]}, None, m.start()
 
 
+_RUST_USE_OK = re.compile(r"[\w:{}*,\s]+(?:\s+as\s+\w+)?\Z")
+
+
+def _rust_use_tree(expr: str, prefix: str = ""):
+    """Flatten ``a::{b, c::{D as E, self}, f::*}`` into (path, alias) pairs."""
+    expr = expr.strip()
+    depth, start, parts = 0, 0, []
+    i = expr.find("{")
+    if i < 0:
+        am = re.match(r"(.+?)\s+as\s+(\w+)$", expr)
+        path, alias = (am.group(1), am.group(2)) if am else (expr, None)
+        path = path.replace(" ", "")
+        if path:
+            yield (f"{prefix}::{path}" if prefix else path), alias
+        return
+    head = expr[:i].replace(" ", "").rstrip(":")
+    j = expr.rfind("}")
+    if j < i:
+        return
+    inner = expr[i + 1 : j]
+    for k, ch in enumerate(inner):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(inner[start:k])
+            start = k + 1
+    parts.append(inner[start:])
+    base = "::".join(x for x in (prefix, head) if x)
+    for part in parts:
+        if part.strip():
+            yield from _rust_use_tree(part, base)
+
+
 def _rust_imports(text: str):
-    for m in re.finditer(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);", text, re.M):
+    for m in re.finditer(r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);", text, re.M):
         expr = " ".join(m.group(1).split())
-        bm = re.match(r"(.*)::\s*\{(.*)\}$", expr)
-        items = [(bm.group(1).strip(), x.strip()) for x in bm.group(2).split(",") if x.strip()] if bm else [(None, expr)]
-        for prefix, item in items:
-            if "{" in item:
-                continue
-            am = re.match(r"(.+?)\s+as\s+(\w+)$", item)
-            path, alias = (am.group(1), am.group(2)) if am else (item, None)
-            path = path.replace(" ", "")
-            full = f"{prefix}::{path}" if prefix else path
+        if len(expr) > 2000 or not _RUST_USE_OK.match(expr):
+            continue  # prose inside a string or comment that happens to start with "use"
+        for full, alias in _rust_use_tree(expr):
+            full = full.lstrip(":")
             last = full.rsplit("::", 1)[-1]
-            if last in ("*", "self"):
-                yield full.rsplit("::", 1)[0], {}, None, m.start()
-            else:
+            if last == "*":
+                yield full[:-3], {}, None, m.start()
+            elif last == "self" and "::" in full:
+                mod = full[: -len("::self")]
+                yield mod, {alias or mod.rsplit("::", 1)[-1]: mod.rsplit("::", 1)[-1]}, None, m.start()
+            elif full:
                 yield full, {alias or last: last}, None, m.start()
+    # `mod parser;` brings the child module into scope under its own name
+    for m in re.finditer(r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", text, re.M):
+        yield f"self::{m.group(1)}", {m.group(1): m.group(1)}, None, m.start()
+
+
+_RUST_DEREF = {"Box", "Rc", "Arc", "Ref", "RefMut", "Cow", "Pin", "MutexGuard", "RwLockReadGuard",
+               "RwLockWriteGuard", "ManuallyDrop"}  # fmt: skip
+
+
+def _rust_type_name(node, data: bytes, bounds: dict[str, str] | None = None) -> str | None:
+    """The nominal type a method call on a value of this type is dispatched to
+    (through references and smart pointers), or None when that is not a named type."""
+    for _ in range(6):
+        if node is None:
+            return None
+        t = node.type
+        if t == "type_identifier":
+            name = data[node.start_byte : node.end_byte].decode("utf-8", "replace")
+            return (bounds or {}).get(name, name)
+        if t in ("reference_type", "pointer_type"):
+            node = node.child_by_field_name("type")
+        elif t == "scoped_type_identifier":
+            full = re.sub(r"\s+", "", data[node.start_byte : node.end_byte].decode("utf-8", "replace"))
+            return full if re.fullmatch(r"[\w:]+", full) else None
+        elif t == "generic_type":
+            base = node.child_by_field_name("type")
+            bname = (_rust_type_name(base, data) or "").rsplit("::", 1)[-1]
+            if bname in _RUST_DEREF:
+                args = node.child_by_field_name("type_arguments")
+                node = next((c for c in (args.named_children if args is not None else []) if c.type != "lifetime"), None)
+            else:
+                return bname
+        elif t in ("dynamic_type", "abstract_type", "bounded_type"):
+            node = next((c for c in node.named_children if c.type != "lifetime"), None)
+        else:
+            return None
+    return None
+
+
+_RUST_UNWRAP = {"unwrap", "expect", "unwrap_or_default", "unwrap_or", "unwrap_or_else", "unwrap_unchecked"}
+_RUST_SAME = {"clone", "borrow", "borrow_mut", "as_ref", "as_mut", "to_owned", "by_ref", "as_deref", "as_deref_mut"}
+
+
+def _rust_ret(node, data: bytes, bounds: dict[str, str]) -> tuple[str, bool] | None:
+    """Return type of a function as (type name, wrapped in Result/Option)."""
+    t = node.child_by_field_name("return_type")
+    wrapped = False
+    if t is not None and t.type == "generic_type" and \
+            (_rust_type_name(t.child_by_field_name("type"), data) or "").rsplit("::", 1)[-1] in ("Result", "Option"):
+        args = t.child_by_field_name("type_arguments")
+        t = next((c for c in (args.named_children if args is not None else []) if c.type != "lifetime"), None)
+        wrapped = True
+    name = _rust_type_name(t, data, bounds) if t is not None else None
+    return (name, wrapped) if name else None
+
+
+def _rust_expr(node, data: bytes, table: dict, depth: int = 0) -> list | None:
+    """A small type expression for a value: what the resolver needs to know to find the
+    type a method call on it dispatches to. ``["T", name]`` a named type, ``["self"]``,
+    ``["field", e, f]``, ``["call", e, method]`` (its return type), ``["path", qual, fn]``
+    (return type of a path call), ``["unwrap", e]`` (the payload of a Result / Option)."""
+    if node is None or depth > 8:
+        return None
+    t = node.type
+    txt = lambda n: data[n.start_byte : n.end_byte].decode("utf-8", "replace")  # noqa: E731
+    if t == "identifier":
+        return table.get(txt(node))
+    if t == "self":
+        return ["self"]
+    if t in ("reference_expression", "parenthesized_expression", "await_expression"):
+        inner = next((c for c in node.named_children if c.type != "mutable_specifier"), None)
+        return _rust_expr(inner, data, table, depth + 1)
+    if t == "try_expression":
+        e = _rust_expr(node.named_children[0] if node.named_children else None, data, table, depth + 1)
+        return ["unwrap", e] if e else None
+    if t == "field_expression":
+        f = node.child_by_field_name("field")
+        e = _rust_expr(node.child_by_field_name("value"), data, table, depth + 1)
+        return ["field", e, txt(f)] if e and f is not None and f.type in ("field_identifier", "integer_literal") else None
+    if t == "struct_expression":
+        name = _rust_type_name(node.child_by_field_name("name"), data)
+        return ["T", name] if name else None
+    if t == "call_expression":
+        fn = node.child_by_field_name("function")
+        if fn is not None and fn.type == "generic_function":
+            fn = fn.child_by_field_name("function")
+        if fn is None:
+            return None
+        if fn.type == "field_expression":
+            f = fn.child_by_field_name("field")
+            e = _rust_expr(fn.child_by_field_name("value"), data, table, depth + 1)
+            if not e or f is None:
+                return None
+            m = txt(f)
+            return ["unwrap", e] if m in _RUST_UNWRAP else e if m in _RUST_SAME else ["call", e, m]
+        if fn.type == "identifier":
+            return ["path", "", txt(fn)]
+        if fn.type == "scoped_identifier":
+            nm, path = fn.child_by_field_name("name"), fn.child_by_field_name("path")
+            if nm is None or path is None:
+                return None
+            q = re.sub(r"<.*>", "", txt(path))
+            if not re.fullmatch(r"[\w:]+", q):
+                return None
+            return ["path", q.replace("::", "."), txt(nm)]
+    return None
+
+
+def _rust_extra(root, data: bytes, seen: set[tuple[int, int]]):
+    """What the tags query does not give: every type mention, struct literals, turbofish
+    calls, and per-function tables of local / parameter types for receiver inference."""
+    extra: list[tuple[str, Any, Any]] = []
+    locals_by_span: dict[tuple[int, int], dict[str, list | None]] = {}
+    returns: dict[tuple[int, int], tuple[str, bool]] = {}
+    generics: set[str] = set()
+    fn_stack: list[tuple[int, dict, dict]] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        t = node.type
+        while fn_stack and fn_stack[-1][0] <= node.start_byte:
+            fn_stack.pop()
+        if t in ("function_item", "function_signature_item"):
+            bounds: dict[str, str] = {}
+            tp = node.child_by_field_name("type_parameters")
+            if tp is not None:
+                for c in tp.named_children:
+                    if c.type == "constrained_type_parameter":
+                        left, bd = c.child_by_field_name("left"), c.child_by_field_name("bounds")
+                        first = next((x for x in (bd.named_children if bd is not None else []) if x.type != "lifetime"), None)
+                        bn = _rust_type_name(first, data)
+                        if left is not None and bn:
+                            bounds[data[left.start_byte : left.end_byte].decode("utf-8", "replace")] = bn
+            table: dict[str, list | None] = {}
+            locals_by_span[(node.start_byte, node.end_byte)] = table
+            ret = _rust_ret(node, data, bounds)
+            if ret:
+                returns[(node.start_byte, node.end_byte)] = ret
+            fn_stack.append((node.end_byte, table, bounds))
+        elif t == "type_parameters":
+            for c in node.named_children:
+                tid = c if c.type == "type_identifier" else c.child_by_field_name("left") or c.child_by_field_name("name")
+                if tid is not None and tid.type == "type_identifier":
+                    generics.add(data[tid.start_byte : tid.end_byte].decode("utf-8", "replace"))
+        elif t in ("parameter", "let_declaration") and fn_stack:
+            pat = node.child_by_field_name("pattern")
+            if pat is not None and pat.type == "identifier":
+                _end, table, bounds = fn_stack[-1]
+                name = data[pat.start_byte : pat.end_byte].decode("utf-8", "replace")
+                tn = _rust_type_name(node.child_by_field_name("type"), data, bounds)
+                ty: list | None = ["T", tn] if tn else None
+                if ty is None and t == "let_declaration" and node.child_by_field_name("type") is None:
+                    ty = _rust_expr(node.child_by_field_name("value"), data, table)
+                if name in table and table[name] != ty:
+                    table[name] = None  # rebound to something else: do not guess which one a use means
+                else:
+                    table[name] = ty
+        elif t == "type_identifier":
+            span = (node.start_byte, node.end_byte)
+            par = node.parent
+            if span not in seen and par is not None:
+                seen.add(span)
+                if par.type == "scoped_type_identifier" and par.child_by_field_name("name") == node:
+                    outer = par.parent
+                    if outer is not None and outer.type == "struct_expression":
+                        extra.append(("call", node, outer))
+                    else:
+                        extra.append(("type", node, par))
+                elif par.type == "struct_expression":
+                    extra.append(("call", node, par))
+                else:
+                    extra.append(("type", node, node))
+        elif t == "token_tree":
+            # macro arguments are unparsed tokens: `assert_eq!(parse(x), y)`, `vec![a.b()]`. An identifier
+            # directly followed by a parenthesised group is a call; its qualifier is read from the text.
+            kids = node.children
+            for i in range(len(kids) - 1):
+                k, nx = kids[i], kids[i + 1]
+                if k.type == "identifier" and nx.type == "token_tree" and data[nx.start_byte : nx.start_byte + 1] == b"(" \
+                        and nx.start_byte == k.end_byte and (i == 0 or kids[i - 1].type not in ("fn", "!", "$")) \
+                        and (k.start_byte, k.end_byte) not in seen:  # fmt: skip
+                    seen.add((k.start_byte, k.end_byte))
+                    extra.append(("call", k, node))
+        elif t == "call_expression":
+            fn = node.child_by_field_name("function")
+            if fn is not None and fn.type == "generic_function":  # `parse::<u8>()`, `x.collect::<Vec<_>>()`
+                inner = fn.child_by_field_name("function")
+                nm = None
+                if inner is not None:
+                    nm = inner if inner.type == "identifier" else (inner.child_by_field_name("field")
+                                                                   or inner.child_by_field_name("name"))  # fmt: skip
+                if nm is not None and (nm.start_byte, nm.end_byte) not in seen:
+                    seen.add((nm.start_byte, nm.end_byte))
+                    extra.append(("call", nm, node))
+        stack.extend(reversed(node.children))
+    return extra, locals_by_span, generics, returns
 
 
 def _c_imports(text: str):
@@ -334,6 +597,15 @@ def extract(ctx: FileCtx) -> Extraction:
             elif key.startswith("reference."):
                 raw_refs.append((key[10:], nn, nodes[0]))
 
+    rs_locals: dict[tuple[int, int], dict[str, list | None]] = {}
+    rs_generics: set[str] = set()
+    rs_returns: dict[tuple[int, int], tuple[str, bool]] = {}
+    if lang == "rust":
+        seen = {(nn.start_byte, nn.end_byte) for _t, nn, _n in raw_refs}
+        seen |= {(v[2].start_byte, v[2].end_byte) for v in raw_defs.values()}
+        extra, rs_locals, rs_generics, rs_returns = _rust_extra(tree.root_node, data, seen)
+        raw_refs.extend(extra)
+
     uids = {ctx.uid}
 
     def mk_uid(local: str) -> str:
@@ -379,11 +651,17 @@ def extract(ctx: FileCtx) -> Extraction:
         parent = next((d for d in reversed(stack) if d["kind"] in _CONTAINERS and d["end"] >= span[1]), None)
         encl = stack[-1] if stack and stack[-1]["end"] >= span[1] else None
         owner_name = None
-        if parent is None and kind in (K.METHOD, K.FUNCTION):
+        in_ns = parent is not None and bool(parent["rec"].props.get("namespace"))
+        if (parent is None or in_ns) and kind in (K.METHOD, K.FUNCTION):
             owner_name = _owner_type(node, data, lang)
             if owner_name:
                 kind = K.METHOD
-        if parent is not None and parent["kind"] in _TYPELIKE and kind == K.FUNCTION:
+                if in_ns:  # `mod tests { impl Foo { fn f() } }`: the method belongs to Foo, not to the module
+                    own = by_local.get(f"{parent['local']}.{owner_name}") or by_local.get(owner_name)
+                    if own is not None and own["kind"] in _TYPELIKE and not own["rec"].props.get("namespace"):
+                        parent, owner_name = own, None
+        if parent is not None and parent["kind"] in _TYPELIKE and kind == K.FUNCTION \
+                and not parent["rec"].props.get("namespace"):  # a function in `mod x { }` / `namespace x { }` stays one
             kind = K.METHOD
         if parent is not None and parent["kind"] in (K.FUNCTION, K.METHOD) and kind in (K.VARIABLE, K.CONSTANT, K.FIELD):
             continue  # locals
@@ -402,6 +680,21 @@ def extract(ctx: FileCtx) -> Extraction:
             props["macro"] = True
         if tag == "constructor":
             props["constructor"] = True
+        if lang == "rust" and kind in (K.FUNCTION, K.METHOD):
+            ret = rs_returns.get((node.start_byte, node.end_byte))
+            if ret and ret[0] not in rs_generics:
+                props["rs_ret"] = list(ret)
+        if lang == "rust" and kind == K.CLASS:
+            body = node.child_by_field_name("body")
+            if body is not None and body.type == "ordered_field_declaration_list":
+                tys = [_rust_type_name(c, data) for c in body.named_children
+                       if c.type not in ("visibility_modifier", "attribute_item", "line_comment", "block_comment")]  # fmt: skip
+                if any(tys):
+                    props["rs_tuple"] = [t if t and t not in rs_generics else None for t in tys]
+        if lang == "rust" and kind == K.FIELD:
+            ftype = _rust_type_name(node.child_by_field_name("type"), data)
+            if ftype and ftype not in rs_generics:
+                props["rs_type"] = ftype
         if kind in (K.FUNCTION, K.METHOD):
             low = name.lower()
             if (ctx.is_test_path and (low.startswith("test") or low.endswith("test"))) or \
@@ -421,10 +714,13 @@ def extract(ctx: FileCtx) -> Extraction:
         rec = ex.node(uid, kind, name, qname, ctx.relpath, start, end, lang, props, signature=sig,
                       doc=_doc_comment(node, data) if kind not in (K.FIELD, K.VARIABLE) else None, body=body)  # fmt: skip
         d = {"uid": uid, "kind": kind, "local": local, "start": span[0], "end": span[1], "rec": rec,
-             "parent": parent, "encl": encl, "name": name, "members": []}  # fmt: skip
+             "parent": parent, "encl": encl, "name": name, "members": [], "span": (node.start_byte, node.end_byte)}  # fmt: skip
         if parent is not None:
             ex.edge(parent["uid"], uid, E.CONTAINS)
             parent["members"].append(d)
+            if owner_name:  # inside an inline module, owning type declared in another file
+                add_ref(uid, "MEMBER_OF", owner_name, [["g", owner_name, 0.9]], start, {"lang": lang})
+                d["owner"] = owner_name
         elif owner_name and owner_name in by_local and by_local[owner_name]["kind"] in _TYPELIKE:
             ex.edge(by_local[owner_name]["uid"], uid, E.CONTAINS)
             by_local[owner_name]["members"].append(d)
@@ -446,6 +742,9 @@ def extract(ctx: FileCtx) -> Extraction:
                 lines.append("    " + (mem["rec"].signature or mem["name"]))
             d["rec"].body = clip("\n".join(lines), MAX_BODY)
 
+    outline = [d["rec"].signature or d["name"] for d in defs if d["kind"] in (_TYPELIKE | {K.FUNCTION, K.METHOD})]
+    if outline:
+        fnode.body = clip("\n".join(outline), 6000)
     starts = [d["start"] for d in defs]
     top_by_name: dict[str, dict] = {}
     for d in defs:
@@ -499,21 +798,32 @@ def extract(ctx: FileCtx) -> Extraction:
             rtype = E.REFERENCES
         src = enc["uid"] if enc is not None else ctx.uid
         qual = None
-        if rtype == E.CALLS:
+        is_path = False  # rust: `a::b::name` (a path) as opposed to `value.name`
+        if lang == "rust" and rtype != E.CALLS and name in rs_generics:
+            continue  # a generic parameter, not a type
+        if rtype == E.CALLS or lang == "rust":
             pre = data[max(node.start_byte, nn.start_byte - 160) : nn.start_byte].decode("utf-8", "replace")
             qm = _QUAL.search(pre)
             if qm:
                 qual = re.sub(r"\s*(?:\?\.|::|->)\s*|\s*\.\s*", ".", qm.group(1))
+                is_path = lang == "rust" and pre.rstrip().endswith("::")
             elif re.search(r"(?:\?\.|\.|::|->)\s*$", pre):
                 qual = "?"  # called on an expression (`a.b().c()`): receiver unknown, never unqualified
         cands: list[list[Any]] = []
         cls = enclosing_class(enc)
-        if qual is None or qual in _SELF_WORDS:
+        if lang == "rust":
+            own = (qual == "self" and not is_path) or qual == "Self"  # `self::f()` and `super::f()` are module paths
+        else:
+            own = qual in _SELF_WORDS
+        if qual is None or own:
             hit = None
-            if cls is not None:
+            # in Rust and Go a bare `f()` is never a method of the enclosing type
+            if cls is not None and (own or lang not in ("rust", "go")):
                 hit = next((m for m in cls["members"] if m["name"] == name), None)
             if hit is None and qual is None:
                 hit = top_by_name.get(name)
+                if hit is not None and lang in ("rust", "go") and hit["kind"] == K.METHOD and rtype == E.CALLS:
+                    hit = None
             is_macro_call = "macro" in node.type
             if hit is not None and is_macro_call and not hit["rec"].props.get("macro"):
                 hit = None
@@ -524,6 +834,29 @@ def extract(ctx: FileCtx) -> Extraction:
             props["macro_call"] = True
         if qual:
             props["qual"] = qual
+        if is_path:
+            props["path"] = True
+        elif lang == "rust" and rtype == E.CALLS and node.type == "call_expression":
+            callee = node.child_by_field_name("function")
+            if callee is not None and callee.type == "generic_function":
+                callee = callee.child_by_field_name("function")
+            if callee is not None and callee.type == "field_expression":  # a method call: type its receiver
+                fn = enc
+                while fn is not None and fn["span"] not in rs_locals:
+                    fn = fn["encl"]
+                rx = _rust_expr(callee.child_by_field_name("value"), data, rs_locals[fn["span"]] if fn is not None else {})
+                if rx and rx != ["self"]:
+                    props["rx"] = rx
+        elif lang == "rust" and rtype == E.CALLS and node.type == "token_tree" and qual and qual != "?":
+            segs = qual.split(".")  # inside a macro: `x.f()`, `x.field.f()`, `self.field.f()` read from the text
+            fn = enc
+            while fn is not None and fn["span"] not in rs_locals:
+                fn = fn["encl"]
+            rx = ["self"] if segs[0] == "self" else (rs_locals[fn["span"]].get(segs[0]) if fn is not None else None)
+            for seg in segs[1:]:
+                rx = ["field", rx, seg] if rx else None
+            if rx and rx != ["self"]:
+                props["rx"] = rx
         if cls is not None:
             props["cls"] = cls["uid"]
         cands.append(["g", name, 0.0])
@@ -531,9 +864,24 @@ def extract(ctx: FileCtx) -> Extraction:
 
     # ---- imports
     text = data.decode("utf-8", "replace")
+    ascii_only = len(text) == len(data)
+    if fam == "js":
+        dm = re.search(r"^export\s+default\s+(?:async\s+)?(?:function\*?\s+|class\s+)?([A-Za-z_$][\w$]*)\s*[;({\n]", text, re.M)
+        if dm and dm.group(1) not in ("function", "class", "async", "new"):
+            fprops["default_export"] = dm.group(1)
     imp = _IMPORTERS.get(fam)
     if imp is not None:
+        inline_mods = [(d["start"], d["end"]) for d in defs if d["rec"].props.get("namespace")] if lang == "rust" else []
         for spec, names, ns, pos in imp(text):
+            if inline_mods and spec.split("::", 1)[0] in ("super", "self"):
+                # inside `mod tests { use super::*; }` the path starts one level below the file's module
+                bpos = pos if ascii_only else len(text[:pos].encode("utf-8"))
+                depth = sum(1 for a, b in inline_mods if a <= bpos < b)
+                segs = spec.split("::")
+                n = next((i for i, x in enumerate(segs) if x != "super"), len(segs))
+                if depth and n:
+                    segs = (["self"] if n <= depth else ["super"] * (n - depth)) + segs[n:]
+                    spec = "::".join(segs)
             props = {"lang": lang}
             if names:
                 props["names"] = names
@@ -548,7 +896,6 @@ def extract(ctx: FileCtx) -> Extraction:
     hits = 0
     consumed = -1
     line_starts: list[int] | None = None
-    ascii_only = len(text) == len(data)
     for m in _SQL_START.finditer(text):
         p = m.start()
         if p < consumed:

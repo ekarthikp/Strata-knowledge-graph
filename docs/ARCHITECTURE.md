@@ -53,7 +53,7 @@ A Python ref's candidates record what the extractor already worked out locally:
 | `m:Type::a.b` | member `a.b` of `Type`, looked up through the MRO and attribute types |
 | `s:Type::m` | member of the bases of `Type` (`super()`) |
 | `mod:pkg.mod` | module import |
-| `a:name`, `n:name` | name-only fallbacks, used only when unique |
+| `n:name` | unbound bare name, used only when unique (`a:name`, an attribute on an untyped receiver, is recorded but never bound: it was right 14% of the time) |
 
 `Type` is a *type reference*: a class, or a callable whose return type should be used, or `T::member` for "whatever that member is or returns". The resolver completes these with global knowledge: re-export chains through `__init__.py`, a depth-first MRO walk, `self.x = Foo()` attribute types, return annotations.
 
@@ -84,6 +84,14 @@ All multi-hop work happens on numpy arrays.
 - **An embedder:** any `list[str] -> array[n, d]` callable via `--embedder module:function`.
 - **After changing an extractor:** bump `EXTRACT_VERSION` in `pipeline.py`; existing graphs re-extract on the next run.
 
+## Compiler oracle (SCIP)
+
+When a source has a SCIP index, its occurrences are loaded into an `oracle` table keyed by *(file, line, name as written)*. During resolution every reference is first looked up there. A hit replaces all heuristics: the target is the node at the definition position the compiler reports (confidence 1.0), or an external symbol named `package.Type.member`. If the compiler binds the name to something the graph does not model (a parameter, a property signature), no edge is made. If the file is covered but the compiler has no symbol at that position, heuristics still run but are capped at 0.5.
+
+Strata's extractors keep doing what a SCIP index does not: classifying the reference (call, inheritance, type use, read, write) and attributing it to the enclosing function.
+
+The same comparison run in reverse is the accuracy test for the heuristic resolver: resolve once with the oracle and once without, and diff the edge sets.
+
 ## Not built
 
-SCIP / LSIF import for compiler-accurate edges in non-Python languages; incremental symbol resolution; OCR and media; an approximate-nearest-neighbour index; clustering or replication.
+Incremental symbol resolution; OCR and media; an approximate-nearest-neighbour index; clustering or replication; local type inference for non-Python languages (use SCIP instead).

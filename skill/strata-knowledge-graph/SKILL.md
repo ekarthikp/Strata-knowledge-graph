@@ -49,6 +49,7 @@ Rules:
 - If `.strata/graph.db` already exists, run `strata refresh` rather than indexing from scratch. Unchanged files are skipped.
 - **Run `strata refresh` after you edit files** and before you rely on the graph again. A stale graph gives confident wrong answers.
 - Indexing a dependency alongside the project turns calls into that library from external references into real edges. Offer this when the question crosses a library boundary.
+- **Exact edges:** if the repository has a SCIP index (`index.scip` at its root, or pass `--scip <file>`), Strata uses the compiler's resolution for every reference. Offer to generate one when precision matters, for example `npx @sourcegraph/scip-typescript index` or `npx @sourcegraph/scip-python index . --project-name <name>`.
 - Useful flags: `--no-history` (skip git mining), `--exclude 'vendor/*'`, `--no-gitignore` (include files git ignores, such as local data), `--no-samples` (store no example values from data files; use it when data may be sensitive), `--sql-dialect postgres`.
 - Database URLs may contain a password. Never echo one back to the user; Strata masks it in the graph.
 - Report indexing errors to the user briefly. One file failing does not stop the run.
@@ -61,6 +62,8 @@ Follow this order. Stop as soon as you have what the task needs.
 |---|---|---|
 | Orient | `strata overview` | sources, languages, main areas, most central symbols, entry points, tables, documents. Once per session. |
 | Find | `strata search "<name or description>"` | exact identifiers and natural-language descriptions both work |
+| Locate | `strata locate "<issue or task text>"` | rank the files and symbols most likely to need attention |
+| Map | `strata architecture` | components recovered from real dependencies, with key symbols and who depends on whom |
 | Gather | `strata context "<task>" --budget 4000` | ranked source code, signatures and doc passages for a task, with the edges between them |
 | Inspect | `strata show <ref>` | location, signature, docstring, source, relations |
 | Relations | `strata neighbors <ref> -t CALLS --dir in` | direct callers; `--dir out` for callees |
@@ -81,13 +84,12 @@ Every edge carries a confidence and an origin. Treat them as evidence, not decor
 
 | Confidence | Meaning | How to use it |
 |---|---|---|
-| 1.0 | stated in the source, or resolved through imports and scopes | rely on it |
-| 0.7 – 0.95 | resolved through inferred types, enclosing class, package, or an explicit doc role | rely on it, mention it is inferred if the stakes are high |
-| 0.4 – 0.6 | unique-name or naming-convention match | a lead; open the source to confirm |
-| 0.2 – 0.4 | ambiguous between two candidates | verify before using |
+| 1.0 | stated in the source, resolved through imports and scopes, or from a compiler (SCIP) index | rely on it |
+| 0.7 – 0.95 | import binding, same file, own class, inferred receiver type | rely on it; measured 0.92 – 1.00 precise against compiler output |
+| 0.45 – 0.5 | unique-name match | a lead (about half are right); open the source to confirm |
 
 - Add `--min-conf 0.7` when the answer must be dependable (impact analysis, refactors). `impact` defaults to 0.5.
-- Python edges are resolved semantically and are the most reliable. Other languages are resolved through imports and naming; they bind fewer call sites, and calls on untyped local variables are left out on purpose.
+- Python edges are resolved semantically (0.97 precision and recall for calls against a compiler index on Flask). Other languages are resolved through imports and naming (calls: 0.91 precision / 0.85 recall on a TypeScript repository, 0.99 / 0.83 on a Rust workspace against rustc); calls on untyped receivers are left out on purpose. With a SCIP index all of them are exact.
 - **Missing edges are not proof of absence.** Dynamic code (metaclasses, reflection, untyped receivers, framework magic) leaves references unbound. If the graph shows no callers for something that looks used, confirm with a text search before telling the user it is dead code.
 - When you state a fact that rests on an edge below 0.7, say so.
 
@@ -163,7 +165,7 @@ strata mcp-config                      # prints the JSON entry with the absolute
 claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 ```
 
-The server exposes the same operations as tools: `kg_overview`, `kg_schema`, `kg_search`, `kg_node`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
+The server exposes the same operations as tools: `kg_overview`, `kg_architecture`, `kg_schema`, `kg_search`, `kg_locate`, `kg_node`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
 
 ## 7. Other operations
 

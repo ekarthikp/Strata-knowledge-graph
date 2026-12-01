@@ -72,7 +72,7 @@ def is_distinctive_identifier(tok: str) -> bool:
     return bool(re.search(r"[a-z][A-Z]|[A-Z]{2,}[a-z]", tok))
 
 
-def fts_query(q: str, require_all: bool = False) -> str | None:
+def fts_query(q: str, require_all: bool = False, max_terms: int = 24) -> str | None:
     """Build a safe FTS5 MATCH expression from free text or identifiers."""
     toks: dict[str, None] = {}
     for w in _WORD.findall(q):
@@ -90,7 +90,7 @@ def fts_query(q: str, require_all: bool = False) -> str | None:
     if not toks:
         return None
     joiner = " AND " if require_all else " OR "
-    return joiner.join(f'"{t}"' for t in list(toks)[:24])
+    return joiner.join(f'"{t}"' for t in list(toks)[:max_terms])
 
 
 def slugify(text: str, maxlen: int = 48) -> str:

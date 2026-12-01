@@ -26,6 +26,7 @@ import ast
 import builtins
 import json
 import os
+import warnings
 from functools import lru_cache
 from typing import Any
 
@@ -426,6 +427,11 @@ class _PyModule:
         if self.exports is not None:
             props["exports"] = self.exports[:200]
         mod.props = props
+        # searchable outline of the file: what a reader would see in a repo map
+        outline = [n.signature or n.name for n in self.ex.nodes
+                   if n.kind in (K.CLASS, K.INTERFACE, K.ENUM, K.FUNCTION, K.METHOD, K.CONSTANT) and n is not mod]
+        if outline:
+            mod.body = clip("\n".join(outline), 6000)
         self.ex.refs.extend(self._refs.values())
         return self.ex
 
@@ -749,7 +755,8 @@ class _PyModule:
         f = node.func
         c = self._candidates(f, scope)
         if c:
-            self._ref(self._owner(scope), E.CALLS, c[1], c[0], node.lineno)
+            # the line of the callee *name* (last attribute), not of the start of a multi-line chain
+            self._ref(self._owner(scope), E.CALLS, c[1], c[0], getattr(f, "end_lineno", None) or node.lineno)
         base, attrs = self._chain(f)
         if not isinstance(base, ast.Name):
             self._visit(base, scope)
@@ -806,7 +813,7 @@ class _PyModule:
             kind, val = self._lookup(base.id, scope)
             if kind == "q" and val:
                 self._ref(self._owner(scope), E.WRITES if store else E.REFERENCES, attrs[-1],
-                          [["q", f"{val}.{'.'.join(attrs)}", 1.0]], node.lineno)  # fmt: skip
+                          [["q", f"{val}.{'.'.join(attrs)}", 1.0]], getattr(node, "end_lineno", None) or node.lineno)  # fmt: skip
             elif kind == "local" and val:
                 self._ref(self._owner(scope), E.WRITES if store else E.READS, attrs[0],
                           [["m", f"{val}::{attrs[0]}", 0.8]], node.lineno)  # fmt: skip
@@ -840,7 +847,9 @@ def _complexity(fn: ast.AST) -> int:
 
 def extract_python_source(ctx: FileCtx, text: str) -> Extraction:
     try:
-        tree = ast.parse(text)
+        with warnings.catch_warnings():  # invalid escapes in the analysed code are not our warnings
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError) as exc:
         ex = Extraction(extractor="python", error=f"{type(exc).__name__}: {exc}")
         modq, _ = module_qname(ctx.root, ctx.relpath)

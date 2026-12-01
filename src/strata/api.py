@@ -27,7 +27,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from .graph import Graph
+from .graph import PPR_WEIGHTS, Graph
 from .model import DEPENDENCY_EDGES, FILE_KINDS, SYMBOL_KINDS, E, K, Node
 from .query.cypher import Cypher
 from .search import Searcher, expand_kinds
@@ -536,6 +536,117 @@ class Strata:
             out.extend(rel_lines)
         return "\n".join(out).rstrip() + "\n"
 
+    # ----------------------------------------------------------------- locate
+    @staticmethod
+    def _locate_params(query: str, overrides: dict | None) -> dict:
+        """An issue-sized text carries far more lexical evidence than a one-line task, so it
+        gets a wider seed pool and leans harder on the text match than on graph spreading
+        (settings chosen on the development split of benchmarks/swebench_lite_localization.py)."""
+        P = {"pool": 40, "alpha": 0.5, "decay": 0.5, "damp": 0.0, "top_n": 4}
+        if len(query) > 240 or query.count("\n") >= 2:
+            P.update(pool=80, alpha=0.7)
+        P.update(overrides or {})
+        return P
+
+    def _locate_scores(self, query: str, mode: str, include_tests: bool, use_history: bool, P: dict):
+        g = self.graph
+        kinds = [K.FUNCTION, K.METHOD, K.CLASS, K.INTERFACE, K.ENUM, K.TYPE, K.MODULE, K.CONSTANT, K.CHUNK,
+                 K.SECTION, K.TABLE, K.DOCUMENT]  # fmt: skip
+        hits = self.searcher.search(query, kinds=kinds, limit=P["pool"], include_tests=include_tests or None,
+                                    vectors=(mode != "bm25"), identifiers=P.get("identifiers", True))  # fmt: skip
+        score = np.zeros(g.n, dtype=np.float64)
+        if not hits:
+            return g, score
+        top = hits[0].score
+        seeds: dict[int, float] = {}
+        for h in hits:
+            try:
+                i = g.idx(h.node.id)
+            except KeyError:
+                continue
+            seeds[i] = h.score / top
+            score[i] = h.score / top
+        if mode == "graph" and seeds:
+            w = dict(PPR_WEIGHTS)
+            w[E.MODIFIES] = w[E.AUTHORED] = 0.0
+            if not use_history:
+                w[E.CO_CHANGES] = 0.0
+            ppr = g.ppr(seeds, w)
+            ppr = ppr / np.power(np.maximum(g.rank(), 0.25), P["damp"])
+            ppr = ppr / max(float(ppr.max()), 1e-12)
+            score = P["alpha"] * score + (1 - P["alpha"]) * ppr
+        return g, score
+
+    def locate(self, query: str, limit: int = 10, mode: str = "graph", include_tests: bool = False,
+               use_history: bool = True, include_docs: bool = False, _params: dict | None = None) -> list[dict]:  # fmt: skip
+        """Rank the files (and the symbols inside them) most likely to be
+        relevant to an issue, task or question.
+
+        ``mode``: ``bm25`` (lexical only), ``hybrid`` (lexical + vectors) or
+        ``graph`` (hybrid seeds, then relevance spread along typed edges).
+        Long inputs (an issue with a traceback) are mined for identifiers,
+        file paths and stack frames rather than treated as a bag of words.
+        """
+        P = self._locate_params(query, _params)
+        g, score = self._locate_scores(query, mode, include_tests, use_history, P)
+        allowed = {K.FUNCTION, K.METHOD, K.CLASS, K.INTERFACE, K.ENUM, K.TYPE, K.MODULE, K.CONSTANT, K.TABLE,
+                   K.FIELD, K.VARIABLE}  # fmt: skip
+        if include_docs:
+            allowed |= {K.CHUNK, K.SECTION, K.DOCUMENT}
+        mask = g.kind_mask(allowed)
+        if not include_tests:
+            mask &= ~g.in_tests
+        score = np.where(mask, score, 0.0)
+        k = min(400, int((score > 0).sum()))
+        if k == 0:
+            return []
+        idx = np.argpartition(-score, k - 1)[:k]
+        idx = idx[np.argsort(-score[idx])]
+        nodes = self.store.nodes(g.node_id(int(i)) for i in idx)
+        per_file: dict[tuple, list[tuple[float, Node]]] = defaultdict(list)
+        for i in idx:
+            nd = nodes.get(g.node_id(int(i)))
+            if nd is None or not nd.path:
+                continue
+            if not include_tests and (nd.props.get("is_test") or nd.props.get("in_test_file")):
+                continue
+            per_file[(nd.source_id, nd.path)].append((float(score[i]), nd))
+        ranked = []
+        for (sid, path), items in per_file.items():
+            fs = sum(sc * (P["decay"] ** j) for j, (sc, _n) in enumerate(items[: P["top_n"]]))
+            ranked.append((fs, sid, path, items))
+        ranked.sort(key=lambda r: -r[0])
+        out = []
+        for fs, sid, path, items in ranked[:limit]:
+            syms = [self._brief(n, score=round(sc, 3)) for sc, n in items[:4] if n.kind != K.MODULE]
+            out.append({"path": path, "source": self.store.source_name(sid), "score": round(fs, 4), "symbols": syms})
+        return out
+
+    def locate_symbols(self, query: str, limit: int = 10, mode: str = "graph", include_tests: bool = False,
+                       use_history: bool = True, kinds: Iterable[str] = (K.FUNCTION, K.METHOD),
+                       _params: dict | None = None) -> list[dict]:  # fmt: skip
+        """Like :meth:`locate`, but ranks individual functions / methods."""
+        P = self._locate_params(query, _params)
+        g, score = self._locate_scores(query, mode, include_tests, use_history, P)
+        mask = g.kind_mask(set(kinds))
+        if not include_tests:
+            mask &= ~g.in_tests
+        score = np.where(mask, score, 0.0)
+        k = min(limit * 3, int((score > 0).sum()))
+        if k == 0:
+            return []
+        idx = np.argpartition(-score, k - 1)[:k]
+        idx = idx[np.argsort(-score[idx])]
+        nodes = self.store.nodes(g.node_id(int(i)) for i in idx)
+        out = []
+        for i in idx:
+            nd = nodes.get(g.node_id(int(i)))
+            if nd is not None and nd.path:
+                out.append(self._brief(nd, score=round(float(score[i]), 4)))
+            if len(out) >= limit:
+                break
+        return out
+
     # ---------------------------------------------------------------- overview
     def overview(self, top: int = 15) -> dict:
         s = self.store
@@ -591,6 +702,18 @@ class Strata:
         out["quality"] = {"unresolved_references": unresolved,
                           "note": "edges carry confidence; filter with min_conf or r.confidence in queries"}  # fmt: skip
         return out
+
+    def architecture(self, top: int = 20) -> dict:
+        """Components of the code base and how they depend on each other."""
+        from .components import architecture
+
+        g = self.graph
+        if getattr(self, "_arch_version", None) != g.version:
+            self._arch = architecture(self.store, g, top=max(top, 20))
+            self._arch_version = g.version
+        res = dict(self._arch)
+        res["components"] = res["components"][:top]
+        return res
 
     # ------------------------------------------------------------------ query
     def query(self, cypher: str, limit: int = 50, min_conf: float = 0.0, timeout: float = 15.0) -> dict:

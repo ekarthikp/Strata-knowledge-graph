@@ -11,16 +11,18 @@ strata serve          # MCP server: any agent can now query the graph
 
 Most code-graph tools parse syntax trees and match references by name. Strata does three things on top of that.
 
-**1. It resolves, it does not guess.** Python references are bound through scopes, import tables, re-export chains, the class hierarchy, attribute types and return annotations. `self.db.execute()` lands on `Database.execute` because `self.db = db or connect()` and `connect() -> Database`. Other languages are bound through their import tables, enclosing types, field types and package directories. A reference that cannot be bound on evidence is left unbound rather than attached to a look-alike.
+**1. It resolves, it does not guess.** Python references are bound through scopes, import tables, re-export chains, the class hierarchy, attribute types and return annotations. `self.db.execute()` lands on `Database.execute` because `self.db = db or connect()` and `connect() -> Database`. Other languages are bound through their import tables, enclosing types, field types and package directories. A reference that cannot be bound on evidence is left unbound rather than attached to a look-alike. Where a compiler-backed [SCIP](https://github.com/sourcegraph/scip) index exists, Strata uses it as the resolver and every bound edge is the compiler's answer.
 
 **2. Every edge says how much to trust it.**
 
-| confidence | meaning |
-|---|---|
-| 1.0 | stated in the source, or resolved through imports and scopes |
-| 0.7 – 0.95 | resolved through inferred types, enclosing class, package, or an explicit doc role |
-| 0.4 – 0.6 | unique-name or naming-convention match |
-| 0.2 – 0.4 | ambiguous between two candidates |
+| confidence | meaning | measured precision¹ |
+|---|---|---|
+| 1.0 | stated in the source, resolved through imports and scopes, or taken from a compiler (SCIP) index | 0.96 (Python) |
+| 0.9 – 0.95 | import binding, same file, own class | 0.92 – 1.00 |
+| 0.7 – 0.8 | inferred receiver type, inherited member, imported file | 0.93 – 0.99 |
+| 0.45 – 0.5 | unique name within the source or the imports | 0.47 – 0.70 |
+
+¹ Share of `CALLS` edges at that confidence that a compiler-backed SCIP index agrees with (Flask for Python, `got` for TypeScript). See [Measured](#measured).
 
 Each edge also has an `origin`: `extracted`, `resolved`, `inferred` or `history`. Pass `min_conf` to any tool to keep only solid edges.
 
@@ -54,7 +56,9 @@ Python 3.10+. Tested on 3.10, 3.11 and 3.13. Extras: `code` (tree-sitter), `docs
 | Local directory or file | path | everything below |
 | Any git remote | `https://…`, `git@…`, `ssh://…` (uses your own `git` and credentials) | plus commits, authors, issue references, co-change coupling |
 | Python | `ast` + scope / type analysis | modules, classes, functions, methods, fields, constants; calls, inheritance, overrides, reads / writes, decorators, raises, type uses |
-| 39 other languages | tree-sitter tags (JS, TS, Java, Go, Rust, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, …) | definitions, containment, calls, inheritance, imports with bindings |
+| Rust | tree-sitter + a Cargo-aware resolver | definitions, containment, calls, trait implementations, imports; plus crate and module paths, field / local / return types for method calls, calls inside macro arguments |
+| 38 other languages | tree-sitter tags (JS, TS, Java, Go, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, …) | definitions, containment, calls, inheritance, imports with bindings |
+| SCIP index (`index.scip`, `--scip`) | scip-typescript, scip-python, scip-java, rust-analyzer, scip-go, scip-clang … | compiler-grade targets for every reference, external symbols with package and version, `implements` / `overrides` |
 | Markdown, reST, HTML, text, PDF, DOCX, notebooks | built-in parsers | section tree, passages, links, mentions of symbols / tables / columns |
 | CSV / TSV, Excel, JSON / JSONL, Parquet, ORC, Feather, SQLite | profiling, no data copied | tables, columns, types, null ratio, cardinality, foreign keys, sheet formula lineage |
 | `.sql`, dbt models | sqlglot | schemas, foreign keys, table **and column** lineage through CTEs |
@@ -81,6 +85,8 @@ claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 | `kg_paths` | k shortest paths between two things, across domains |
 | `kg_impact` | dependents with the dependency chain, tests to run, docs to review, co-changing files |
 | `kg_context` | relevance-ranked source packed into a token budget |
+| `kg_locate` | rank the files and symbols most relevant to an issue or task description |
+| `kg_architecture` | components recovered from the dependency graph, with key symbols and inter-component dependencies |
 | `kg_query` | Cypher subset for anything else |
 | `kg_schema`, `kg_refresh` | query vocabulary; incremental re-index after edits |
 
@@ -95,6 +101,10 @@ strata traverse flask.app.Flask.wsgi_app -t CALLS --depth 3
 strata impact flask.config.Config --depth 2
 strata path docs/runbook.pdf sql/schema.sql::orders.amount
 strata context "fix the daily revenue rebuild" --budget 4000
+strata locate "session cookie is not refreshed when permanent"
+strata architecture
+strata index . --scip index.scip                   # compiler-grade resolution
+strata eval                                       # localisation benchmark over your own git history
 strata query 'MATCH (c:class)-[:INHERITS*1..6]->(b {name:"Field"}) RETURN count(DISTINCT c)'
 strata export --format neo4j-csv -o out/          # also jsonl, graphml
 ```
@@ -118,24 +128,76 @@ On a 2-core container, Python 3.13.
 
 | Repository | Files | Index time | Graph |
 |---|---|---|---|
-| Flask (+2,000 commits) | 218 | 3.0 s | 6.6k nodes, 16k edges |
-| Django (+300 commits) | 4,292 | 26 s | 90k nodes, 334k edges |
+| Flask (+2,000 commits) | 218 | 3.0 s | 6.6k nodes, 15k edges |
+| Django (+300 commits) | 4,292 | 25 s | 90k nodes, 332k edges |
 | gin (Go) / gson (Java) / ripgrep (Rust) / got (TS) | 124 – 310 | 1.3 – 2.9 s | 3.5k – 7k nodes |
 
 Django after indexing: no-change re-index 0.2 s; one changed file 6.6 s; graph load 0.5 s; search 14 ms; 4-hop caller closure 1.3 ms; impact of `Model.save` (3,900 dependents, 8,500 tests) 150 ms; 4,000-token context 80 ms; peak memory 450 MB; database 273 MB.
 
-Resolution on Python: Flask 92% of references bound, Django 79%. The rest are dynamic (untyped receivers, metaclass-generated attributes) and are left unbound.
+### Resolution accuracy, against a compiler
 
-Precision on other languages: I drew 64 random `CALLS` edges with confidence ≥ 0.7 across the Go, Java, Rust and TypeScript repositories and checked each against its source line; 61 were correct, and the three misses traced to two heuristics that are now fixed. That is a small sample, not a benchmark.
+I generated SCIP indexes with compiler-backed indexers (scip-python for Flask, scip-typescript for `got`), then compared the edges Strata's own resolver produces with the compiler's. Precision is the share of Strata's edges the compiler agrees with; recall is the share of the compiler's in-repository edges Strata finds.
+
+| | Python (Flask) | TypeScript (`got`), first version | TypeScript (`got`), now |
+|---|---|---|---|
+| `CALLS` precision / recall | 0.97 / 0.97 | 0.63 / 0.93 | 0.91 / 0.85 |
+| `INSTANTIATES` | 0.97 / 1.00 | 0.67 / 1.00 | 0.74 / 0.99 |
+| `INHERITS` | 1.00 / 1.00 | 0.79 / 1.00 | 0.79 / 1.00 (14 edges) |
+| `USES_TYPE` | – | 0.92 / 1.00 | 0.98 / 0.99 |
+
+The first-version TypeScript column is the code as originally released. An earlier README quoted "61 of 64 sampled edges correct"; the compiler comparison showed that hand sample was too kind. Three name-only rules turned out to be right 7 – 14% of the time and were deleted; names imported from external packages are now never bound to in-repo look-alikes; definitions nested inside functions are no longer visible from other files. Precision is a lower bound: where the compiler has no symbol (dynamic values, `any`), Strata's edge counts as wrong even when it is right.
+
+**Rust is checked against rustc itself.** No language server is involved: the compiler dumps its mid-level IR, where every call is already bound to one definition (`benchmarks/rust_compiler_oracle.py`, works on any Cargo workspace). On ripgrep (10 crates, 2,870 compiled functions):
+
+| Rust `CALLS` (ripgrep) | precision | recall |
+|---|---|---|
+| generic rules, before | 0.93 (1,816 / 1,950) | 0.31 (1,816 / 5,805) |
+| Rust resolver, now | 0.99 (4,473 / 4,508) | 0.83 (4,473 / 5,410) |
+
+What changed: Cargo workspace crates and the `mod` tree are resolved as paths (`crate::`, `super::`, `other_crate::`, `[[bin]] path`, `pub use` facades) instead of file-name suffixes; struct, tuple-struct, parameter and `let` types are read, and return types are followed through chains (`Builder::new().x()?.y()`); calls inside macro arguments (`assert_eq!(f(x), ..)`) are seen; a bare `f()` is never bound to a method; a name with a known external type is never bound to an in-repo look-alike. Caveats: the resolver was developed against this same repository, so these are not held-out numbers; owners are matched by type name; the remaining misses are loop variables, closure parameters, generic parameters and pattern bindings, which need real type inference.
+
+References bound without a compiler index: Flask 85%, Django 78% (down from 92% and 79%: the difference is the guesses that were removed). With an index, every reference the compiler resolves is bound, including calls into dependencies: on `got`, 4,546 call edges to external symbols versus 1,321 without.
+
+### File localisation, replayed from git history
+
+Each commit is a query (its subject) with a gold answer (the library files it changed); history-derived signals are switched off so the answer cannot leak. `strata eval` runs this on any indexed repository.
+
+| | cases | BM25 hit@1 / @5 / @10 | Graph hit@1 / @5 / @10 | all gold files in top 10: BM25 → graph |
+|---|---|---|---|---|
+| Flask | 255 | 0.48 / 0.77 / 0.81 | 0.48 / 0.84 / 0.95 | 0.68 → 0.85 |
+| requests | 51 | 0.65 / 0.94 / 0.94 | 0.71 / 0.90 / 1.00 | 0.90 → 0.98 |
+| click | 392 | 0.73 / 0.93 / 0.94 | 0.72 / 0.94 / 0.99 | 0.88 → 0.95 |
+
+Spreading relevance over the graph helps most where it should: finding *all* the files a change touches. It does not move the top-1 result. The built-in hashing vectors add nothing measurable over BM25 (the "hybrid" rows of `strata eval`), which is why a real embedding model is the recommended upgrade. Caveats: code is indexed at HEAD, commit subjects are terser than issue reports, and parameters were chosen on Flask.
+
+### A public benchmark: SWE-bench Lite code localisation
+
+The task and metric are LocAgent's ([ACL 2025](https://arxiv.org/abs/2503.09089)): given only the issue text, rank the files and functions the fix touches; a task counts at k only if *every* gold location is in the top k. 274 tasks, 12 repositories, each indexed at the task's base commit. Strata runs with **no language model**: about 2 s to re-index and 0.4 s to answer per task on two cores (`benchmarks/swebench_lite_localization.py`).
+
+| System | model | file Acc@1 | @3 | @5 | function Acc@5 | @10 |
+|---|---|---|---|---|---|---|
+| BM25 (as reported by LocAgent) | none | 38.7 | | | | |
+| Jina-Code-v2 / CodeSage-large-v2 / E5-base-v2 / CodeRankEmbed (reported) | trained embedder | 43.4 / 47.8 / 49.6 / 52.6 | | | | |
+| **Strata `locate`, text only** | none | 50.4 | 71.2 | 81.4 | 38.7 | 51.1 |
+| **Strata `locate`, graph** | none | 49.3 | 71.5 | 81.0 | 41.2 | 54.4 |
+| SWE-agent / OpenHands (reported) | Claude 3.5 | 77.4 / 76.3 | 87.2 / 89.8 | 90.2 / 90.2 | | |
+| LocAgent (its released outputs, re-scored here) | Claude 3.5 | 77.7 | 92.0 | 94.2 | 65.7 | 68.2 |
+
+Read it this way. As a retriever Strata is 12 points above the paper's BM25 baseline at top-1 and level with trained code-embedding models, without a model or a GPU. It is 28 points below the agent systems, and that gap is not a graph problem: those systems put a large language model in a loop that reads code, follows edges and reconsiders, and nothing here does that reasoning. Strata is the layer such an agent calls. I did not run an agent over Strata's tools (no model API in my environment), so there is no number for that configuration, and I am not claiming one.
+
+Other honest details: ranking settings were chosen on 62 tasks from 8 repositories; on the 212 tasks from the 4 repositories never looked at (Django, SymPy, Matplotlib, scikit-learn) the graph row is 49.5 / 71.7 / 82.1, so the settings did not overfit. Spreading over the graph does not improve file ranking for issue text (it is one point worse at top-1); it improves function ranking by 2 – 3 points. My re-scoring of LocAgent's outputs reproduces its published file numbers (77.74 / 91.97 / 94.16) to the decimal; function-level gold is derived differently from theirs, so only the file columns are directly comparable with the paper.
 
 ## Limits you should know about
 
-- **Non-Python resolution is heuristic.** It binds a third to a half of call sites inside a repository; most of the rest are standard-library or third-party calls, and calls on untyped local variables are skipped on purpose. For compiler-grade edges in those languages the right next step is importing SCIP indexes, which is not built yet.
+- **Without a SCIP index, non-Python resolution is heuristic.** Against a compiler, calls reach 0.91 precision / 0.85 recall on TypeScript and 0.99 / 0.83 on Rust (one repository each, and the Rust resolver was tuned on that repository). Go and Java use the generic rules and are unmeasured. Generate a SCIP index (one command for most languages) when the edges have to be exact.
+- **No-model localisation tops out near 50% top-1 on SWE-bench Lite.** That is embedding-retriever territory, well short of LLM agents (77%+). Use `locate` to hand an agent its starting points, not as the final answer.
+- **SCIP was exercised with scip-typescript and scip-python only.** The reader handles the format generally, but other indexers are untested. A Python index built in an environment where the project is also *installed* reports in-repo symbols as external; Strata maps those back, which worked on Flask and may not on every layout.
 - **Global passes re-run on every change.** Parsing is incremental, but symbol resolution and linking are recomputed over all references (4 – 6 s on Django). Fine per commit, slow per keystroke.
-- **The default embedder is lexical, not semantic.** It is a feature-hashing embedder that needs no model. Plug in a real one with `--embedder st:<model>` or `--embedder module:function`; I could not download a model in my test environment, so that path is unexercised.
+- **The default embedder is lexical, not semantic, and measurably adds nothing over BM25.** It is a feature-hashing embedder that needs no model. Plug in a real one with `--embedder st:<model>` or `--embedder module:function`; I could not download a model in my test environment, so that path is unexercised.
 - **Single-node storage.** One SQLite file with an in-memory CSR snapshot for traversal. It was exercised to 90k nodes / 334k edges; it is not a clustered database and makes no attempt to be one. `strata export` moves the graph into Neo4j or anything else.
 - **Object stores and non-SQLite databases** go through fsspec and SQLAlchemy and were tested against fsspec's in-memory filesystem and SQLite URLs only. I had no S3 bucket or Postgres to point at.
 - **Not everything wired is exercised.** Tests and real-repo runs cover Python, TypeScript, JavaScript, Go, Java and Rust; the other languages use the same code path but I did not run them. Hudi, ORC, Feather and gzipped CSV are implemented and untested.
+- **`kg_architecture` is a map, not a verified decomposition.** The components come from community detection on the dependency graph and were checked by eye on Flask and Django, not against a labelled architecture.
 - **Scanned PDFs** are flagged (`no_text_layer`) and not OCR'd. Images, audio and video are not ingested.
 - **Example values** from data files are stored in the graph (skipped for columns whose name looks sensitive). Use `--no-samples` to store none.
 
@@ -149,15 +211,18 @@ src/strata/
   extract/        python_ast, treesitter, docs, data, sql, lake
   gitsrc.py       clone / update, history mining
   resolve.py      global symbol resolution (refs -> edges)
+  scip.py         SCIP reader: compiler index as resolution oracle
+  components.py   architecture recovery (Louvain communities)
+  evals.py        commit-replay localisation benchmark
   link.py         cross-domain linking (docs, SQL, data, tests)
   graph.py        CSR snapshot: BFS, k-shortest paths, personalised PageRank
   search.py       hybrid retrieval          embed.py   vector layer
   query/cypher.py query parser and executor
   api.py          overview, node, traverse, paths, impact, context
   mcp_server.py   MCP stdio server          cli.py     command line
-tests/            44 end-to-end tests over a workspace spanning every format
+tests/            51 end-to-end tests over a workspace spanning every format
 skill/            agent skill (SKILL.md) that teaches the workflow
-docs/ARCHITECTURE.md
+docs/ARCHITECTURE.md, docs/RESEARCH.md
 ```
 
 MIT licensed.

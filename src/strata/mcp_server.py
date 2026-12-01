@@ -27,8 +27,8 @@ MAX_RESULT_CHARS = 60_000
 INSTRUCTIONS = """Strata is a knowledge graph of this project's code, documentation, data and git history.
 Use it instead of grepping and opening files one by one.
 
-Typical flow: kg_overview once to orient -> kg_search to find entry points -> kg_context for a
-task-sized bundle of the relevant source -> kg_traverse / kg_paths / kg_impact for structure ->
+Typical flow: kg_overview (and kg_architecture) once to orient -> kg_locate for an issue or kg_search for a
+name -> kg_context for a task-sized bundle of the relevant source -> kg_traverse / kg_paths / kg_impact for structure ->
 kg_query (Cypher subset; see kg_schema) for anything else.
 
 Nodes are referenced by uid, qualified name (pkg.mod.Class.method), dotted suffix (Class.method), bare name or
@@ -114,6 +114,19 @@ TOOLS: list[dict[str, Any]] = [
          "budget_tokens": _i("Approximate token budget", 6000),
          "seeds": _arr("Node references that must anchor the context"), "kinds": _arr(_KINDS),
          "include_tests": {"type": "boolean", "description": "Include test code (default false)"}}}},
+    {"name": "kg_locate",
+     "description": "Given an issue, bug report or task description, rank the files most likely to need attention, "
+                    "with the symbols inside each. Search hits seed a personalised PageRank over the typed graph, "
+                    "so files that are structurally tied to the matches are found even when they share no words "
+                    "with the description.",
+     "inputSchema": {"type": "object", "required": ["query"], "properties": {
+         "query": _s("Issue text or task description"), "limit": _i("Max files", 10),
+         "include_tests": {"type": "boolean", "description": "Rank test files too (default false)"}}}},
+    {"name": "kg_architecture",
+     "description": "The code base as components: files grouped by how they actually depend on each other, each "
+                    "with its directory, distinctive vocabulary, key symbols, main files, and which components it "
+                    "depends on / is used by. Use for 'how is this system organised' questions.",
+     "inputSchema": {"type": "object", "properties": {"top": _i("Max components", 20)}}},
     {"name": "kg_query",
      "description": "Run a read-only Cypher-subset query for anything the other tools do not cover. Supports "
                     "MATCH with labels, property maps, typed/directed/variable-length relationships (*1..5), path "
@@ -154,6 +167,8 @@ class Server:
             "kg_context": lambda p: a.context(p["task"], int(p.get("budget_tokens", 6000)), p.get("seeds"),
                                               p.get("kinds"), bool(p.get("include_tests", False)))["text"],
             "kg_query": lambda p: a.query(p["cypher"], int(p.get("limit", 50)), float(p.get("min_conf", 0.0))),
+            "kg_locate": lambda p: a.locate(p["query"], int(p.get("limit", 10)), include_tests=bool(p.get("include_tests", False))),
+            "kg_architecture": lambda p: a.architecture(int(p.get("top", 20))),
             "kg_refresh": lambda p: self._refresh(),
         }  # fmt: skip
 

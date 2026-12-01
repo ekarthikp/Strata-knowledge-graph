@@ -370,13 +370,23 @@ class Linker:
 
     @staticmethod
     def _overlap(a: dict, b: dict) -> float | None:
+        """Estimated set *containment* of the smaller column in the larger one.
+
+        Joinability is a containment question (LSH Ensemble, Zhu et al. 2016;
+        JOSIE, Zhu et al. 2019): 20 distinct customer ids that all occur among
+        60 customers are perfectly joinable although their Jaccard similarity
+        is only 0.33. Jaccard is estimated from the bottom-k sketches, then
+        converted with the two distinct counts:  |A∩B| = J(|A|+|B|)/(1+J)."""
         sa, sb = a.get("sketch"), b.get("sketch")
         if not sa or not sb:
             return None
-        k = min(len(sa), len(sb), 48)
+        k = min(max(len(sa), len(sb)), 48)
         union = sorted(set(sa) | set(sb))[:k]
         both = set(sa) & set(sb)
-        return sum(1 for h in union if h in both) / max(1, len(union))
+        jac = sum(1 for h in union if h in both) / max(1, len(union))
+        na, nb = a.get("sketch_n") or len(sa), b.get("sketch_n") or len(sb)
+        inter = jac * (na + nb) / (1 + jac)
+        return max(0.0, min(1.0, inter / max(1, min(na, nb))))
 
     def _joinable(self, stats: Counter) -> None:
         groups: dict[str, list[int]] = defaultdict(list)
