@@ -142,8 +142,11 @@ class Structure:
             for i, line in enumerate(data.decode("utf-8", "replace").split("\n"), 1):
                 quotes = (line.count('"""') + line.count("'''")) if py else 0
                 for n, pat in want:
-                    if n in line and pat.search(line):
+                    m = pat.search(line) if n in line else None
+                    if m:
                         where = "doc" if not is_code else "docstring" if (in_str or quotes) else "code"
+                        if where == "docstring" and line.count("{", 0, m.start()) > line.count("}", 0, m.start()):
+                            where = "code"  # `{name(...)}` inside a triple-quoted f-string runs
                         hits[n].append((sid, path, i, line.strip(), where))
                 if quotes % 2:
                     in_str = not in_str
@@ -292,7 +295,10 @@ class Structure:
         for sid, path, line, text, where in sorted(set(hits), key=lambda h: (h[1], h[2])):
             kind = self.classify(name, text) if where == "code" else where
             if kind == "definition":
+                counts["definition"] += 1
                 continue
+            if kind == "string" and re.search(r"\{[^{}]*(?<![\w$])" + re.escape(name) + r"\s*\(", text):
+                kind = "call"  # an f-string placeholder
             enc, en = node_at(sid, path, line)
             if en is not None and not tests and is_test(en):
                 continue
@@ -412,6 +418,8 @@ def _check_block(name: str, c: dict, what: str = "the direct callers above") -> 
     scope = "indexed code and docs" if c["scanned_all_files"] else "the files on disk (some sources could not be read)"
     out = [f"text check - all {total} lines containing the word `{name}` in {scope}, accounted for:"]
     inside = c["call_sites"] - len(c["unbound"]) - sum(c["elsewhere"].values())
+    if k.get("definition"):
+        out.append(f"  {k['definition']} definition line{'s' if k['definition'] != 1 else ''} (`def {name}` and same-named definitions)")
     out.append(f"  {inside} call{'s' if inside != 1 else ''} `{name}(` - every one inside {what}"
                + (" (all their lines are listed there)" if inside else ""))  # fmt: skip
     for other, n in sorted(c["elsewhere"].items()):
@@ -501,7 +509,9 @@ def render_table_users(d: dict) -> str:
     c = d.get("check")
     if c:
         if not c["unlinked"]:
-            out.append(f"text check: no other function mentions `{t.name}` in code.")
+            out.append(f"text check - every line of indexed code containing the word `{t.name}` is inside the functions above "
+                       f"or is a comment / docstring.")  # fmt: skip
+            out.append(f"  => a grep for `{t.name}` returns nothing else; nothing is left to look up.")
         else:
             out.append(f"text check: {len(c['unlinked'])} more place{'s' if len(c['unlinked']) != 1 else ''} mention `{t.name}` "
                        f"in code without a parsed statement (SQL built at run time, or a string a test compares):")  # fmt: skip

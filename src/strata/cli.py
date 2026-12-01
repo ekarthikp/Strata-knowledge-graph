@@ -93,6 +93,11 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("locations", nargs="+", metavar="path:line")
     a.add_argument("--json", action="store_true")
 
+    a = sub.add_parser("map", help="write an HTML page: where to start reading, how the parts fit, what to do first")
+    a.add_argument("-o", "--out", default="strata-map.html")
+    a.add_argument("--source", help="which indexed source (default: the first)")
+    a.add_argument("--json", action="store_true", help="print the data instead of writing the page")
+
     a = sub.add_parser("users", help="functions whose SQL reads or writes a table, checked against the source text")
     a.add_argument("table")
     a.add_argument("--no-tests", action="store_true")
@@ -210,6 +215,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "where":
             res = kg.where(*args.locations)
             _print(res) if args.json else print(structure.render_where(res))
+        elif args.cmd == "map":
+            from .viz import render_map
+
+            data = kg.code_map(args.source)
+            if args.json:
+                _print(data)
+            else:
+                with open(args.out, "w", encoding="utf-8") as f:
+                    f.write(render_map(data))
+                print(f"{args.out}: {len(data['steps'])} steps to start with, {len(data['areas'])} areas, "
+                      f"{len(data['findings'])} findings. Open it in a browser.")
         elif args.cmd == "users":
             res = kg.table_users(args.table, tests=not args.no_tests)
             _print(_plain(res)) if args.json else print(structure.render_table_users(res))

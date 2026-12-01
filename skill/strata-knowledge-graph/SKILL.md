@@ -60,6 +60,7 @@ Follow this order. Stop as soon as you have what the task needs.
 
 | Step | Command | Purpose |
 |---|---|---|
+| Show a person | `strata map -o map.html` | one HTML page: where to start reading, how the directories depend on each other, what to do first. Offer it when the user is new to the code base or asks where to begin. |
 | Orient | `strata overview` | sources, languages, main areas, most central symbols, entry points, tables, documents. Once per session. |
 | Find | `strata search "<name or description>"` | exact identifiers and natural-language descriptions both work |
 | Locate | `strata locate "<issue or task text>"` | rank the files and symbols most likely to need attention |

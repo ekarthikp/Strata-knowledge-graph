@@ -602,3 +602,26 @@ def test_cli_answers_a_miss_on_stdout(tmp_path, capsys):
     assert main(["--db", str(tmp_path / "g.db"), "neighbors", "src/util.py:helper", "--dir", "in", "-t", "CALLS"]) == 0
     out = capsys.readouterr().out
     assert "CALLS in (3)" in out and "app.py:6  a" in out and "{" not in out
+
+
+def test_map_page_names_where_to_start_and_what_to_do(tmp_path):
+    from strata.viz import render_map
+
+    kg = _mini(tmp_path)
+    (tmp_path / "README.md").write_text("# Mini\n\nA tiny project.\n")
+    (tmp_path / "main.py").write_text("from src.util import other\nfrom src import db\n\n\ndef main():\n    return other()\n")
+    kg.index(str(tmp_path), name="r", history=False)
+    data = kg.code_map()
+    titles = [s["title"] for s in data["steps"]]
+    assert titles[0].startswith("Read what the project says") and data["steps"][0]["what"] == "README.md"
+    assert any(s["what"] == "main.py" for s in data["steps"])  # the entry point
+    assert any("orders" in s["what"] for s in data["steps"])  # the data it keeps
+    ids = {a["id"] for a in data["areas"]}
+    assert {"src", "(top level)"} <= ids
+    top, src = (next(a for a in data["areas"] if a["id"] == i) for i in ("(top level)", "src"))
+    assert top["layer"] < src["layer"]  # code that uses src sits above it
+    assert any(l["from"] == "(top level)" and l["to"] == "src" for l in data["links"])
+    html = render_map(data)
+    assert html.startswith("<!DOCTYPE html>") and "</html>" in html and "__DATA__" not in html
+    assert json.loads(html.split('type="application/json">', 1)[1].split("</script>", 1)[0])["name"] == "r"
+    kg.close()

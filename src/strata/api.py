@@ -195,6 +195,12 @@ class Strata:
         """Functions whose SQL reads or writes ``table``, plus other places that mention it."""
         return self.structure.table_users(table, tests, check)
 
+    def code_map(self, source: str | None = None) -> dict:
+        """Data behind ``strata map``: a reading order, the areas and their dependencies, and findings."""
+        from .viz import build_map
+
+        return build_map(self, source)
+
     def neighbors(self, ref: str | int | Node, types: Iterable[str] | None = None, direction: str = "both",
                   limit: int = 25, min_conf: float = 0.0) -> dict:  # fmt: skip
         """Direct relationships grouped as ``"<TYPE> out"`` / ``"<TYPE> in"``."""

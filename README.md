@@ -95,6 +95,7 @@ claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 ## CLI and Python
 
 ```bash
+strata map -o map.html                             # a page: where to start reading, how the parts fit, what to do first
 strata callers src/intake.py:upload_meta --depth 2  # who calls it: one line per caller, then a text check
 strata refs upload_meta                            # every occurrence, attributed to its function (grep, labelled)
 strata where api/jobs.py:263 tests/test_x.py:44    # which function each line is inside
@@ -135,7 +136,38 @@ Measured with models as the agent, on a 56k-line private Python code base commit
 | Fable, grep only | 12 / 12 | ~1,600 tokens | 5.3 |
 | Fable with these commands | 12 / 12 | ~1,070 tokens | 4.2 |
 
+| Opus with these commands and the project rule below | 12 / 12 | ~550 tokens | 2.2 |
+| Fable with these commands and the project rule below | 12 / 12 | ~610 tokens | 2.6 |
+
+The rule, for your `CLAUDE.md` / `AGENTS.md`. Without it Opus and Fable re-read part of the evidence on most questions; with it they answered 10 and 8 of 12 from one command, with the same accuracy, including the two questions where the graph had missed calls (the check lists those, and the rule sends the agent to exactly those lines):
+
+```
+When `strata callers` or `strata users` ends its text check with "nothing is left to look up", its list is the
+answer: do not grep or re-read the repository for that question. When the check lists lines under "NOT linked"
+or "uses as a value", look at exactly those lines and at nothing else.
+```
+
 What this does and does not show. The saving is large for the model that trusts the answer (Sonnet answered 10 of 12 from one command) and smaller for the stronger ones, which still re-read part of the evidence on most questions; showing the whole accounting in the output, rather than a verdict, moved Opus from never answering from the graph alone to doing so on 3 of 12. Accuracy was already at the ceiling without the graph for Opus and Fable. One run per arm, one repository, and only the question shapes these commands were built for: nothing here measures open-ended work such as debugging. Before these commands existed, with JSON-only `neighbors` / `traverse`, the same models used the graph on 1 (Sonnet) and 9 (Opus) of 12 questions and saved nothing. The check also does real work: on two questions the graph had missed calls on receivers built by a helper or by `__new__`; the check listed them as not linked, and the agents read exactly those lines and got the full answer.
+
+### Next to Graphify, on the same questions
+
+[Graphify](https://github.com/Graphify-Labs/graphify) 0.9.124, code-only build (no model), on the same repository and the 36 questions used above. Graph against graph: each tool's own edges, scored with the reference answers; output size is `strata callers` / `strata users` against `graphify explain --all`.
+
+| | Strata | Graphify |
+|---|---|---|
+| Direct callers (24 questions): fully correct | 23 | 22 |
+| Callers of callers (6): fully correct / recall | 5, 0.99 | 3, 0.74 |
+| Functions that touch a table (6): fully correct | 6 | 0 - its code-only graph has no table nodes |
+| Wrong items in any answer | none | none |
+| Output per direct-caller answer | ~1,500 characters, with the text check | ~1,750 characters, callers mixed with everything else the node touches |
+| Tells you when its own list is incomplete | yes (both of its misses were flagged) | no |
+| Build time for this repository | 5 s | 14 s |
+
+Read it fairly: on plain "who calls this" the two graphs are about equally good here, and neither ever named a wrong caller. Strata's margin is in following calls a second hop, in linking SQL to tables, and in saying when it is unsure. Graphify does things Strata does not: an interactive graph view, a model-written report, images / audio / video, community summaries, integrations for a dozen assistants, and a very large user base. One repository, one language, no agents in this comparison, and Graphify's optional SQL and LLM passes were not enabled.
+
+### A map for people
+
+`strata map` writes one self-contained HTML page for someone new to the code: a reading order (the README, the entry point, the request handlers, the class most files lean on, the busiest tables, one request traced from the door to the data, the tests), the directories laid out by dependency with entry code at the top and foundations at the bottom, and a short list of things to do first (heavily used functions no test calls, large functions others depend on, directories that depend on each other both ways, definitions whose name appears nowhere else, tables written from several files). Every item carries the command that shows more. It is static analysis and says so on the page.
 
 ```python
 from strata.api import Strata
