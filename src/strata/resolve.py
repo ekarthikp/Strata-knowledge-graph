@@ -29,11 +29,14 @@ from .model import E, K, NodeRec
 from .store import Store
 
 _CODE_KINDS = (K.MODULE, K.CLASS, K.INTERFACE, K.ENUM, K.TYPE, K.FUNCTION, K.METHOD, K.VARIABLE,
-               K.CONSTANT, K.FIELD, K.DOCUMENT)  # fmt: skip  (documents: notebooks carry code refs)
+               K.CONSTANT, K.FIELD, K.DOCUMENT, K.COMPONENT, K.PORT, K.ELEMENT)  # fmt: skip  (documents: notebooks carry code refs)
+_RTE_API = re.compile(r"Rte_(I?Read|DRead|Receive|I?Write|IWriteRef|Send|Switch|I?Invalidate|Mode|Prm|CData|Call|Result|"
+                      r"IsUpdated|Feedback|IStatus)_(\w+)$")  # fmt: skip
+_RTE_WRITES = frozenset({"Write", "IWrite", "IWriteRef", "Send", "Switch", "Invalidate", "IInvalidate"})
 _TYPELIKE = frozenset({K.CLASS, K.INTERFACE, K.ENUM, K.TYPE})
 _CALLABLE = frozenset({K.FUNCTION, K.METHOD})
 _VALUE = frozenset({K.VARIABLE, K.CONSTANT, K.FIELD})
-_PHASES = [(E.IMPORTS,), ("MEMBER_OF",), (E.INHERITS, E.IMPLEMENTS), (E.USES_TYPE,),
+_PHASES = [("AR_REF", "AR_SYMBOL", "AR_CONNECT", "AR_IMPL"), (E.IMPORTS,), ("MEMBER_OF",), (E.INHERITS, E.IMPLEMENTS), (E.USES_TYPE,),
            (E.CALLS, E.REFERENCES, E.READS, E.WRITES, E.DECORATED_BY, E.RAISES)]  # fmt: skip
 _FAMILY = {"javascript": "js", "typescript": "js", "tsx": "js", "c": "c", "cpp": "c", "objc": "c",
            "java": "jvm", "kotlin": "jvm", "scala": "jvm", "groovy": "jvm"}  # fmt: skip
@@ -103,6 +106,24 @@ class Resolver:
         self.rs_ret: dict[int, tuple] = {}
         self.rs_tuple: dict[int, list] = {}
         self.namespaces: set[int] = set()  # inline modules: containers, but not types
+        # C, C++ and Java: declared types, argument counts, file-local functions, macros
+        self.f_ty: dict[int, str] = {}
+        self.ret_ty: dict[int, str] = {}
+        self.np: dict[int, tuple[int, int]] = {}
+        self.pt: dict[int, list[str]] = {}
+        self.c_static: set[int] = set()
+        self.c_alias: dict[str, set[str]] = defaultdict(set)
+        self.c_mx: dict[str, list[str]] = {}
+        self.c_decls: dict[int, list[str]] = {}
+        self.macro_nodes: set[int] = set()
+        self.ctors: set[int] = set()
+        self.pkg: dict[int, str] = {}
+        # AUTOSAR: ports by name, the interface behind each port, the component a C file implements
+        self.ar_ports: dict[str, list[int]] = defaultdict(list)
+        self.ar_iface: dict[int, int] = {}
+        self.ar_swc_of_file: dict[int, set[int]] = defaultdict(set)
+        self.ar_frags: dict[int, list[int]] = {}
+        self.ar_dest: dict[str, str] = {}
         q = (f"SELECT id, uid, kind, name, qname, source_id, path, lang, props, start_line, end_line FROM nodes "
              f"WHERE kind IN ({','.join('?' * len(_CODE_KINDS))})")  # fmt: skip
         for nid, uid, kind, name, qname, sid, path, lang, props, sl, el in self.db.execute(q, _CODE_KINDS):
@@ -116,6 +137,8 @@ class Resolver:
             self.uid2id[uid] = nid
             if qname and kind != K.DOCUMENT:
                 self.by_qname[qname].append(nid)
+            if kind == K.PORT:
+                self.ar_ports[name].append(nid)
             if kind == K.MODULE and path:
                 self.file_by_path[(sid, path)] = nid
                 if lang == "python" and qname:
@@ -138,6 +161,31 @@ class Resolver:
                     self.in_tests.add(nid)
                 if '"namespace"' in props:
                     self.namespaces.add(nid)
+                if lang in ("java", "cpp", "c"):
+                    p = json.loads(props)
+                    if "ty" in p:
+                        self.f_ty[nid] = p["ty"]
+                    if "ret" in p:
+                        self.ret_ty[nid] = p["ret"]
+                    if "np" in p:
+                        self.np[nid] = tuple(p["np"])
+                    if "pt" in p:
+                        self.pt[nid] = p["pt"]
+                    if p.get("static"):
+                        self.c_static.add(nid)
+                    if p.get("constructor"):
+                        self.ctors.add(nid)
+                    if p.get("macro"):
+                        self.macro_nodes.add(nid)
+                        if p.get("alias"):
+                            self.c_alias[name].add(p["alias"])
+                        if p.get("mx"):
+                            self.c_mx.setdefault(name, p["mx"])
+                    if kind == K.MODULE:
+                        if p.get("decls"):
+                            self.c_decls[nid] = p["decls"]
+                        if p.get("package"):
+                            self.pkg[nid] = p["package"]
                 if lang == "rust" and kind == K.FIELD and '"rs_type"' in props:
                     self.rs_field_type[nid] = json.loads(props)["rs_type"]
                 elif lang == "rust" and '"rs_ret"' in props:
@@ -158,13 +206,23 @@ class Resolver:
                     if "type_q" in p:
                         self.var_type[nid] = p["type_q"]
         self.py_roots = {q.split(".", 1)[0] for q in self.py_modules}
+        if self.ar_ports or any(l == "arxml" for l in self.lang.values()):
+            for ids in self.by_qname.values():
+                if len(ids) > 1:
+                    parts = sorted(i for i in ids if self.lang.get(i) == "arxml")
+                    if len(parts) > 1:
+                        for i in parts:
+                            self.ar_frags[i] = parts
         # containment
         self.members: dict[int, dict[str, int]] = defaultdict(dict)
         self.parent: dict[int, int] = {}
-        for src, dst in self.db.execute("SELECT src, dst FROM edges WHERE type='CONTAINS'"):
+        self.ovl: dict[tuple[int, str], list[int]] = defaultdict(list)  # every overload of a member
+        for src, dst in self.db.execute("SELECT src, dst FROM edges WHERE type='CONTAINS' ORDER BY dst"):
             if dst in self.kind and src in self.kind:
                 self.parent[dst] = src
                 self.members[src].setdefault(self.name[dst], dst)
+                if self.kind[dst] in _CALLABLE:
+                    self.ovl[(src, self.name[dst])].append(dst)
         # name indexes
         self.py_top: dict[str, list[int]] = defaultdict(list)
         self.py_mem: dict[str, list[int]] = defaultdict(list)
@@ -225,6 +283,8 @@ class Resolver:
         self._mro: dict[int, list[int]] = {}
         self._qc: dict[str, Any] = {}
         self._tc: dict[str, int | None] = {}
+        self._nt: dict[tuple, int | None] = {}
+        self._incl: dict[int, set[int]] = {}
         self.imports_of: dict[int, dict[str, Any]] = {}
         self.field_type: dict[int, int] = {}
         # compiler oracle (SCIP), when one has been imported for a source
@@ -681,6 +741,244 @@ class Resolver:
         return []
 
     # -------------------------------------------------------- generic lookup
+    # ------------------------------------------- typed receivers (C++, Java)
+    def _outer(self, cid: int | None) -> list[int]:
+        """A class and the classes it is nested in, innermost first."""
+        out: list[int] = []
+        while cid is not None and len(out) < 8:
+            if self.kind.get(cid) in _TYPELIKE and cid not in self.namespaces:
+                out.append(cid)
+            cid = self.parent.get(cid)
+        return out
+
+    _LOOSE = frozenset({"?", "Object", "T", "auto"})
+    _NUM = frozenset({"int", "long", "short", "byte", "double", "float", "Integer", "Long", "Short", "Byte",
+                      "Double", "Float", "Number", "num", "size_t", "unsigned", "bool", "char"})  # fmt: skip
+    _STR = frozenset({"String", "CharSequence", "Comparable", "Serializable", "char*", "string", "string_view"})
+
+    def _arg_fit(self, m: int, ax: list, ctx: tuple) -> int | None:
+        """How well the arguments of a call suit overload ``m``; None when one of them cannot be passed."""
+        pt = self.pt.get(m)
+        if not pt:
+            return 0
+        src, fid, cls = ctx
+        mf, mp = self.file_of.get(m), self.parent.get(m)
+        mcls = mp if self.kind.get(mp or -1) in _TYPELIKE else None
+        score = 0
+        for a, p in zip(ax, pt):
+            if a is None or p in self._LOOSE:
+                continue
+            if a[0] == "L":
+                lit = a[1]
+                if lit == "null":
+                    if p in self._NUM and p[:1].islower():
+                        return None
+                elif lit in ("String", "char*"):
+                    if p in ("String", "char*", "string"):
+                        score += 2
+                    elif p not in self._STR:
+                        return None
+                elif lit in ("int", "double", "char", "num", "boolean", "bool"):
+                    if p == lit or (lit == "boolean" and p == "Boolean"):
+                        score += 2
+                    elif p in self._NUM and lit not in ("boolean", "bool"):
+                        score += 1
+                    elif p not in ("Number", "Comparable", "Serializable"):
+                        return None
+                elif lit == "Class":
+                    if p == "Class":
+                        score += 2
+                    elif p not in ("Type", "Serializable", "AnnotatedElement", "GenericDeclaration"):
+                        return None
+                continue
+            P = self._named_type(mf, mcls, p) if mf is not None else None
+            if a[0] == "T" and (A := self._named_type(fid, cls, a[1])) is None:
+                if a[1] == p:
+                    score += 2
+                elif P is not None or (p in self._NUM and p[:1].islower()) or p == "[]":
+                    return None  # a value of a library type is never one of our classes, a number or an array
+                continue
+            A = self._gx(src, fid, cls, a, 4)[0]
+            if A is None:
+                continue
+            if P is None:
+                if p in self._NUM or p in ("String", "char*", "[]"):
+                    return None
+                continue
+            if P == A:
+                score += 2
+            elif P in self.mro(A):
+                score += 1
+            else:
+                return None
+        return score
+
+    def _pick(self, cid: int, name: str, argc: int | None, ax: list | None = None, ctx: tuple | None = None) -> int | None:
+        """Method ``name`` of class ``cid`` or a base, choosing among overloads by argument count
+        and, where the arguments have a known type, by parameter type."""
+        for c in self.mro(cid):
+            lst = self.ovl.get((c, name))
+            if not lst:
+                continue
+            if len(lst) == 1 or argc is None:
+                return lst[0]
+            fit = [m for m in lst if (np := self.np.get(m)) is None or (np[0] <= argc and (np[1] < 0 or argc <= np[1]))]
+            if len(fit) > 1 and ax and ctx:
+                scored = [(s, -i, m) for i, m in enumerate(fit) if (s := self._arg_fit(m, ax, ctx)) is not None]
+                if scored:
+                    return max(scored)[2]
+            if fit:
+                return fit[0]
+            # no overload of this class takes that many arguments: one of a base class may
+        return None
+
+    def _named_type(self, fid: int, cls: int | None, name: str) -> int | None:
+        """The indexed class a type name written in file ``fid`` (inside ``cls``) denotes, or None."""
+        key = (fid, cls, name)
+        if key in self._nt:
+            return self._nt[key]
+        self._nt[key] = None
+        out = self._named_type0(fid, cls, name)
+        self._nt[key] = out
+        return out
+
+    def _named_type0(self, fid: int, cls: int | None, name: str) -> int | None:
+        fam = _family(self.lang.get(fid))
+
+        def types(ids: Iterable[int]) -> list[int]:
+            return [i for i in dict.fromkeys(ids) if self.kind.get(i) in _TYPELIKE and i not in self.namespaces]
+
+        for c in self._outer(cls):  # the class itself, a nested type, one inherited from a base
+            if self.name.get(c) == name:
+                return c
+            for k in self.mro(c):
+                m = self.members.get(k, {}).get(name)
+                if m is not None and self.kind.get(m) in _TYPELIKE:
+                    return m
+        here = types(self.g_file.get(fid, {}).get(name, ()))
+        if here:
+            return ([i for i in here if self.parent.get(i) == fid] or here)[0]
+        imp = self.imports_of.get(fid)
+        if imp:
+            if name in imp["bind"]:
+                files, imported = imp["bind"][name]
+                hit = types(self._in_files(files, imported, E.USES_TYPE))
+                return hit[0] if hit else None
+            if name in imp["ext"]:
+                return None
+        sid = self.src_of[fid]
+        if fam == "jvm":
+            pkg = self.pkg.get(fid)
+            if pkg:
+                hit = [i for i in types(self.by_qname.get(f"{pkg}.{name}", ())) if self.src_of.get(i) == sid]
+                if hit:
+                    return hit[0]
+            near = types(self.g_dir.get((sid, posixpath.dirname(self.path[fid] or ""), fam), {}).get(name, ()))
+            near = [i for i in near if self.kind.get(self.parent.get(i, -1)) == K.MODULE]
+            if len(near) == 1:
+                return near[0]
+            if imp and imp["files"]:  # `import com.acme.shapes.*;`
+                pool = [i for i in types(self._in_files(imp["files"], name, E.USES_TYPE))
+                        if self.kind.get(self.parent.get(i, -1)) == K.MODULE]  # fmt: skip
+                if len(pool) == 1:
+                    return pool[0]
+            return None  # java.lang, or a dependency: not ours
+        pool = types(i for f in self._includes(fid) for i in self.g_file.get(f, {}).get(name, ()))
+        if not pool:
+            pool = types(i for i in self.g_name.get((fam, name), ()) if self.src_of.get(i) == sid)
+        pool = [i for i in pool if self.kind.get(i) != K.TYPE] or pool  # a class over a typedef of the same name
+        if len(pool) > 1:
+            pool = self._closest(fid, pool)
+        return pool[0] if len(pool) == 1 else None
+
+    def _includes(self, fid: int) -> set[int]:
+        """Files reachable from ``fid`` through its imports (C and C++ includes are transitive)."""
+        got = self._incl.get(fid)
+        if got is None:
+            got = set()
+            todo = [fid]
+            while todo and len(got) < 4000:
+                f = todo.pop()
+                for g in (self.imports_of.get(f) or {}).get("files", ()):
+                    if g not in got:
+                        got.add(g)
+                        todo.append(g)
+            self._incl[fid] = got
+        return got
+
+    def _field_class(self, cid: int, attr: str) -> tuple[int | None, bool]:
+        """(class of field ``attr`` of ``cid``, the field exists)."""
+        for c in self.mro(cid):
+            m = self.members.get(c, {}).get(attr)
+            if m is not None and self.kind.get(m) in _VALUE:
+                ty = self.f_ty.get(m)
+                fid = self.file_of.get(m)
+                return (self._named_type(fid, c, ty) if ty and fid is not None else None), True
+        return None, False
+
+    def _ret_class(self, m: int) -> int | None:
+        ty = self.ret_ty.get(m)
+        fid = self.file_of.get(m)
+        if not ty or fid is None:
+            return None
+        par = self.parent.get(m)
+        return self._named_type(fid, par if self.kind.get(par or -1) in _TYPELIKE else None, ty)
+
+    def _gx(self, src: int, fid: int, cls: int | None, e: list | None, depth: int = 0) -> tuple[int | None, bool]:
+        """Evaluate a receiver expression: (its class, or None; whether its type is known not to be ours)."""
+        if not e or depth > 8:
+            return None, False
+        op = e[0]
+        if op == "T":
+            c = self._named_type(fid, cls, e[1])
+            return c, c is None
+        if op == "X":
+            return None, True
+        if op == "this":
+            return cls, False
+        if op == "id":
+            for c in self._outer(cls):
+                t, found = self._field_class(c, e[1])
+                if found:
+                    return t, t is None
+            if _family(self.lang.get(fid)) == "c":  # a file-level variable
+                for v in self.g_file.get(fid, {}).get(e[1], ()):
+                    if self.kind.get(v) in _VALUE and self.parent.get(v) == fid:
+                        ty = self.f_ty.get(v)
+                        t = self._named_type(fid, cls, ty) if ty else None
+                        return t, t is None
+            c = self._named_type(fid, cls, e[1])  # a type: `Parser.parse()`
+            return c, False
+        if op == "field":
+            base, ext = self._gx(src, fid, cls, e[1], depth + 1)
+            if base is None:
+                return None, ext
+            t, found = self._field_class(base, e[2])
+            return t, t is None
+        if op == "call":
+            argc = e[3] if len(e) > 3 else None
+            if e[1] is None:
+                m = None
+                for c in self._outer(cls):
+                    m = self._pick(c, e[2], argc)
+                    if m is not None:
+                        break
+                if m is None:
+                    r = self._generic0(src, E.CALLS, e[2], {"lang": self.lang.get(fid), "argc": argc, "_inner": True})
+                    m = r[0][0] if r and not isinstance(r[0][0], tuple) else None
+                    if m is not None and self.kind.get(m) in _TYPELIKE:
+                        return m, False  # `Shape(3)`: a temporary
+            else:
+                base, ext = self._gx(src, fid, cls, e[1], depth + 1)
+                if base is None:
+                    return None, ext
+                m = self._pick(base, e[2], argc)
+            if m is None:
+                return None, True
+            t = self._ret_class(m)
+            return t, t is None
+        return None, False
+
     def _closest(self, fid: int, cands: list[int]) -> list[int]:
         if len(cands) <= 1:
             return cands
@@ -831,7 +1129,88 @@ class Resolver:
         out = [i for i in out if self.kind.get(self.parent.get(i, -1)) not in _CALLABLE]
         return self._wanted(rtype, out)
 
+    def _one(self, ids: Iterable[int], conf: float) -> list[tuple[Any, float, bool]]:
+        ids = list(dict.fromkeys(ids))
+        if len(ids) == 1:
+            return [(ids[0], conf, False)]
+        if len(ids) > 1 and len({self.parent.get(i) for i in ids}) == 1:
+            return [(ids[0], conf * 0.9, False)]  # overloads of one function: bind to the first
+        return []  # several unrelated candidates: measured against compiler output, guessing is ~8% right
+
+    def _fits(self, ids: list[int], argc: int | None) -> list[int]:
+        """Candidates that accept ``argc`` arguments (all of them when none does, or it is unknown)."""
+        if argc is None or len(ids) < 2:
+            return ids
+        fit = [m for m in ids if (np := self.np.get(m)) is None or (np[0] <= argc and (np[1] < 0 or argc <= np[1]))]
+        return fit or ids
+
+    def _c_free(self, src: int, fid: int, rtype: str, name: str, argc: int | None) -> list[tuple[Any, float, bool]]:
+        """A bare name in C or C++: a function, a macro or a type - wherever the linker would find it."""
+        sid = self.src_of[fid]
+        pool = self._wanted(rtype, [i for i in self.g_name.get(("c", name), ()) if self.src_of.get(i) == sid])
+        pool = [i for i in pool if i not in self.namespaces
+                and self.kind.get(self.parent.get(i, -1)) not in _CALLABLE          # defined inside a function
+                and (i not in self.c_static or self.file_of.get(i) == fid)]         # file-local elsewhere
+        if rtype == E.CALLS:  # a method is reached through an object, never by its bare name
+            pool = [i for i in pool if self.kind[i] != K.METHOD or self.parent.get(i) in self.namespaces]
+        if not pool:
+            return []
+        pool = self._fits(pool, argc)
+        inc = self._includes(fid)
+        fdir = posixpath.dirname(self.path[fid] or "")
+        tiers = (([i for i in pool if self.file_of.get(i) == fid], 0.9),
+                 ([i for i in pool if self.file_of.get(i) in inc], 0.9),
+                 (pool if len({self.file_of.get(i) for i in pool}) == 1 else [],
+                  0.85 if any(name in self.c_decls.get(f, ()) for f in inc) else 0.6),
+                 ([i for i in pool if posixpath.dirname(self.path.get(i) or "") == fdir], 0.85))
+        for group, conf in tiers:
+            r = self._variants(group, conf)
+            if r:
+                return r
+        if src not in self.in_tests:
+            pool = [i for i in pool if i not in self.in_tests] or pool
+        return self._variants(self._closest(fid, pool), 0.5)
+
+    def _variants(self, ids: list[int], conf: float) -> list[tuple[Any, float, bool]]:
+        """One definition, or the same function written once per ``#if`` branch (all of them: which
+        one is compiled depends on a configuration this graph does not have)."""
+        ids = list(dict.fromkeys(ids))
+        if len(ids) <= 1:
+            return [(ids[0], conf, False)] if ids else []
+        first = ids[0]
+        same = [i for i in ids if self.file_of.get(i) == self.file_of.get(first) and self.parent.get(i) == self.parent.get(first)
+                and self.pt.get(i) == self.pt.get(first) and self.np.get(i) == self.np.get(first)]
+        if len(same) == len(ids) and len(ids) <= 4:
+            return [(i, round(conf * 0.9, 3), False) for i in ids]
+        return self._one(ids, conf)
+
     def _generic(self, src: int, rtype: str, name: str, props: dict) -> list[tuple[Any, float, bool]]:
+        if rtype != E.CALLS or props.get("qual") or _family(props.get("lang")) != "c":
+            return self._generic0(src, rtype, name, props)
+        seen = {name}
+        for _ in range(3):  # `#define fits_open_file ffopen`: the call is to ffopen
+            al = self.c_alias.get(name)
+            if not al or len(al) != 1 or next(iter(al)) in seen \
+                    or not self.g_name.get(("c", next(iter(al)))):  # (`#define f z_f` under an #ifdef nobody sets)
+                break
+            name = next(iter(al))
+            seen.add(name)
+        out = self._generic0(src, rtype, name, props)
+        mx = self.c_mx.get(name)
+        depth = props.get("_mx", 0)
+        if mx and depth < 2 and (not out or out[0][0] in self.macro_nodes):
+            # a function-like macro: what its body calls is called from here
+            sub = {k: v for k, v in props.items() if k not in ("argc", "rx")}
+            sub["_mx"] = depth + 1
+            got = {t[0] for t in out} | {src}
+            for callee in mx:
+                for t, conf, part in self._generic(src, rtype, callee, sub):
+                    if t not in got:
+                        got.add(t)
+                        out.append((t, round(conf * 0.9, 3), part))
+        return out
+
+    def _generic0(self, src: int, rtype: str, name: str, props: dict) -> list[tuple[Any, float, bool]]:
         lang = props.get("lang")
         fam = _family(lang)
         if props.get("macro_call"):  # `write!`, `println!`: only ever bound to a macro defined in the file
@@ -844,14 +1223,44 @@ class Resolver:
         cls = self.uid2id.get(props["cls"]) if props.get("cls") else None
         sid = self.src_of[fid]
         fdir = posixpath.dirname(self.path[fid] or "")
-
-        def one(ids: list[int], conf: float) -> list[tuple[Any, float, bool]]:
-            ids = list(dict.fromkeys(ids))
-            if len(ids) == 1:
-                return [(ids[0], conf, False)]
-            if len(ids) > 1 and len({self.parent.get(i) for i in ids}) == 1:
-                return [(ids[0], conf * 0.9, False)]  # overloads of one function: bind to the first
-            return []  # several unrelated candidates: measured against compiler output, guessing is ~8% right
+        one = self._one
+        argc = props.get("argc")
+        ax = props.get("ax")
+        typed = lang in ("java", "cpp", "c")
+        if typed and (cls is None or cls in self.namespaces):
+            cls = None  # (a namespace is not a class; a method defined outside its class body belongs to the class)
+            par = self.parent.get(src) if self.kind.get(src) in _CALLABLE else None
+            if par is not None and self.kind.get(par) in _TYPELIKE and par not in self.namespaces:
+                cls = par
+        if typed and props.get("rx") and rtype == E.CALLS:
+            t, ext = self._gx(src, fid, cls, props["rx"])
+            if t is not None:
+                m = self._pick(t, name, argc, ax, (src, fid, cls))
+                return [(m, 0.9 if props["rx"][0] in ("T", "this", "id") else 0.85, False)] if m is not None else []
+            if ext:
+                return []  # the receiver's type is not one of ours: nothing here can be the callee
+        if typed and props.get("new"):
+            if imp and name in imp["ext"]:
+                return [(("ext", imp["ext"][name]), 0.95, False)]
+            t = self._named_type(fid, cls, name)
+            return [(t, 0.9, False)] if t is not None else []
+        if lang == "cpp" and qual and props.get("path") and rtype == E.CALLS:
+            last = [s for s in qual.split(".") if s][-1]
+            t = self._named_type(fid, cls, last)
+            if t is not None:
+                m = self._pick(t, name, argc, ax, (src, fid, cls))
+                return [(m, 0.9, False)] if m is not None else []
+            spaces = [i for i in self.g_name.get(("c", last), ()) if i in self.namespaces and self.src_of.get(i) == sid]
+            cands = [m for n in spaces for m in self.ovl.get((n, name), ())]
+            cands = [i for i in cands if i not in self.c_static or self.file_of.get(i) == fid]
+            if cands:
+                cands = self._fits(cands, argc)
+                return one(cands, 0.9) or one(self._closest(fid, cands), 0.7)
+            for n in spaces:  # `geo::Shape(..)`
+                m = self.members.get(n, {}).get(name)
+                if m is not None and self.kind.get(m) in _TYPELIKE:
+                    return [(m, 0.9, False)]
+            return []  # std::, or a library that is not indexed
 
         if qual:
             segs = [s for s in qual.split(".") if s] or ["?"]
@@ -943,10 +1352,19 @@ class Resolver:
             r = one(near, 0.85)
             if r:
                 return r
-        if cls is not None and not (fam in ("rust", "go") and rtype == E.CALLS):  # inherited member, implicit this
+        if typed and rtype == E.CALLS:  # implicit this: the class, its bases, the classes it is nested in
+            for i, c in enumerate(self._outer(cls)):
+                m = self._pick(c, name, argc, ax, (src, fid, cls))
+                if m is not None:
+                    return [(m, 0.9 if i == 0 else 0.85, False)]
+            if lang == "java":
+                return []  # Java has no free functions: a bare name is inherited, enclosing or statically imported
+        elif cls is not None and not (fam in ("rust", "go") and rtype == E.CALLS):  # inherited member, implicit this
             m = self._member(cls, name)
             if m is not None and self.kind[m] in (_CALLABLE if rtype == E.CALLS else _CALLABLE | _VALUE | _TYPELIKE):
                 return [(m, 0.8, False)]
+        if fam == "c" and rtype == E.CALLS:
+            return self._c_free(src, fid, rtype, name, argc)
         if fam in _PKG_SCOPED or fam == "c":
             r = one(self._wanted(rtype, self.g_dir.get((sid, fdir, fam), {}).get(name, [])), 0.85)
             if r:
@@ -1042,7 +1460,9 @@ class Resolver:
                     cands = json.loads(cands_s) if cands_s else []
                     props = json.loads(props_s) if props_s else {}
                     stats["refs"] += 1
-                    if rtype == E.IMPORTS:
+                    if rtype.startswith("AR_"):
+                        ok = self._ar(src, rtype, cands, props, line)
+                    elif rtype == E.IMPORTS:
                         ok = self._import(src, name, cands, props, line)
                     elif rtype == "MEMBER_OF":
                         ok = self._member_of(src, name, props)
@@ -1054,6 +1474,8 @@ class Resolver:
                         if len(self.unresolved_sample) < self.sample_size:
                             self.unresolved_sample.append((src_uid, rtype, name, cands_s, line))
             self._overrides()
+            self._declares()
+            self._ar_fragments()
             self._oracle_relationships()
             stats["oracle_resolved"] = self.oracle_hits
             n = self._flush()
@@ -1131,6 +1553,8 @@ class Resolver:
         cid = r[0][0]
         self.members[cid].setdefault(self.name[src], src)
         self.parent[src] = cid
+        if self.kind[src] in _CALLABLE and src not in self.ovl[(cid, self.name[src])]:
+            self.ovl[(cid, self.name[src])].append(src)
         self._put(cid, src, E.CONTAINS, 0.9, None, 1)
         return True
 
@@ -1183,6 +1607,8 @@ class Resolver:
                 return self._emit(src, rtype, targets, props, line, count)
             if key_file in self.oracle_files:
                 cap = 0.5  # the compiler could not bind this name: any heuristic answer is a guess
+        if rtype == E.CALLS and name.startswith("Rte_") and props.get("lang") in ("c", "cpp"):
+            self._rte_api(src, name, line, count)  # (and the call may still resolve to generated RTE code below)
         if generic:
             direct = next((c for c in cands if c[0] == "u"), None)
             if direct is not None and direct[1] in self.uid2id:
@@ -1246,6 +1672,122 @@ class Resolver:
                         self._put(mid, bm, E.OVERRIDES, 1.0, None, 1)
                         break
 
+    # ------------------------------------------------------------- AUTOSAR
+    def _ar_node(self, path: str | None) -> int | None:
+        """Node at an AUTOSAR path (``/Components/Sensor/SpeedOut``), in any indexed ARXML file."""
+        if not path:
+            return None
+        ids = [i for i in self.by_qname.get(path.strip("/").replace("/", "."), ()) if self.lang.get(i) == "arxml"]
+        return min(ids) if ids else None  # (split over files: the first part stands for the element)
+
+    def _ar(self, src: int, rtype: str, cands: list, props: dict, line: int | None) -> bool:
+        path = cands[0][1] if cands else None
+        if not path:
+            return False
+        if rtype == "AR_SYMBOL":  # the C function a runnable is implemented by
+            fns = [i for i in self.g_name.get(("c", path.lstrip("/")), ())
+                   if self.kind[i] == K.FUNCTION and i not in self.macro_nodes]  # fmt: skip
+            fns = self._closest(self.file_of.get(src, src), fns)[:3]
+            comp = src
+            while comp is not None and self.kind.get(comp) != K.COMPONENT:
+                comp = self.parent.get(comp)
+            for fn in fns:
+                self._put(src, fn, E.CALLS, 0.95 if len(fns) == 1 else 0.7, line, 1)
+                if comp is not None and fn in self.file_of:
+                    self.ar_swc_of_file[self.file_of[fn]].add(comp)
+            return bool(fns)
+        dst = self._ar_node(path)
+        if rtype == "AR_REF":
+            etype = props.get("as") or E.REFERENCES
+            if dst is None:  # defined in a file that is not indexed: keep the reference, with its path
+                if re.match(r"^[\w/]+$", path):
+                    self.ar_dest.setdefault(path, props.get("dest") or "")
+                    self._put(src, ("ar", path), etype, 1.0, line, 1)
+                return True
+            if dst != src:
+                self._put(src, dst, etype, 1.0, line, 1)
+            if etype in (E.PROVIDES, E.REQUIRES):
+                self.ar_iface[src] = dst
+            return True
+        if dst is None:
+            return False
+        other = self._ar_node(props.get("to") if rtype == "AR_CONNECT" else props.get("runnable"))
+        if other is None:
+            return False
+        if rtype == "AR_CONNECT":  # provider port -> requester port; or the two ends of a mapping
+            self._put(dst, other, props.get("as") or E.CONNECTS, 1.0, line, 1)
+        else:
+            self._put(other, dst, E.IMPLEMENTS, 1.0, line, 1)  # runnable -> the operation it serves
+        return True
+
+    def _ar_parts(self, nid: int | None) -> list[int]:
+        """An element and the other files' parts of it (AUTOSAR lets one element be split over files)."""
+        return self.ar_frags.get(nid, [nid]) if nid is not None else []
+
+    def _ar_fragments(self) -> None:
+        done = set()
+        for nid, parts in self.ar_frags.items():
+            if parts[0] in done:
+                continue
+            done.add(parts[0])
+            for other in parts[1:]:
+                self._put(parts[0], other, E.SAME_AS, 1.0, None, 1)
+
+    def _rte_api(self, src: int, name: str, line: int | None, count: int) -> bool:
+        """``Rte_Read_<port>_<element>()`` in C: the function reads that element through that port."""
+        m = _RTE_API.match(name)
+        if not m or not self.ar_ports:
+            return False
+        api, rest = m.group(1), m.group(2)
+        comps = self.ar_swc_of_file.get(self.file_of.get(src, -1), ())
+        if comps:
+            ports = [p for c in comps for part in self._ar_parts(c) for p in self.members.get(part, {}).values()
+                     if self.kind.get(p) == K.PORT]  # fmt: skip
+        else:
+            ports = [p for ps in self.ar_ports.values() for p in ps]
+        best: list[tuple[int, int, str]] = []
+        probe = "_" + rest + "_"
+        for p in ports:
+            pn = self.name[p]
+            at = probe.find("_" + pn + "_")
+            if at >= 0:
+                best.append((len(pn), p, probe[at + len(pn) + 2 : -1]))
+        if not best:
+            return False
+        top = max(b[0] for b in best)
+        best = [b for b in best if b[0] == top]
+        if len({b[1] for b in best}) > 1:
+            return False  # two ports fit and nothing says which component this file belongs to
+        _n, port, elem = best[0]
+        etype = E.CALLS if api in ("Call", "Result") else E.WRITES if api in _RTE_WRITES else E.READS
+        conf = 0.9 if comps else 0.7
+        self._put(src, port, E.REFERENCES, conf, line, count)
+        iface = self.ar_iface.get(port)
+        target = next((t for part in self._ar_parts(iface) if (t := self.members.get(part, {}).get(elem)) is not None),
+                      None) if elem else None  # fmt: skip
+        if target is not None:
+            self._put(src, target, etype, conf, line, count)
+        return True
+
+    def _declares(self) -> None:
+        """Header -> the function it declares, when that function is defined in another file."""
+        for fid, names in self.c_decls.items():
+            sid, path = self.src_of[fid], self.path[fid] or ""
+            stem, fdir = path.rsplit(".", 1)[0], posixpath.dirname(path)
+            for name in names:
+                pool = [i for i in self.g_name.get(("c", name), ()) if self.src_of.get(i) == sid
+                        and self.kind[i] == K.FUNCTION and i not in self.c_static and i not in self.macro_nodes
+                        and self.file_of.get(i) != fid and self.kind.get(self.parent.get(i, -1)) not in _CALLABLE]  # fmt: skip
+                if not pool:
+                    continue
+                twin = [i for i in pool if (self.path.get(i) or "").rsplit(".", 1)[0] == stem]
+                near = [i for i in pool if posixpath.dirname(self.path.get(i) or "") == fdir]
+                for group, conf in ((twin, 0.95), (near, 0.9), (pool, 0.8)):
+                    r = self._one(group, conf)
+                    if r:
+                        self._put(fid, r[0][0], E.DECLARES, r[0][1], None, 1)
+                        break
+
     def _oracle_relationships(self) -> None:
         """`implements` / `overrides` facts stated by the compiler index."""
         if not self.oracle:
@@ -1272,7 +1814,12 @@ class Resolver:
         for kind, q in ext:
             if not q or len(q) > 160 or not re.match(r"^[@\w./\-$:]+$", q):
                 continue
-            if kind == "pkg":
+            if kind == "ar":  # an AUTOSAR path nothing indexed defines
+                uid = f"ext:ar:{q}"
+                recs.setdefault(uid, NodeRec(uid, K.EXTERNAL, q.rsplit("/", 1)[-1], q.strip("/").replace("/", "."),
+                                             lang="arxml", shared=True,
+                                             props={"ar_path": q, "ar": self.ar_dest.get(q, ""), "unresolved": True}))  # fmt: skip
+            elif kind == "pkg":
                 uid = f"ext:{q}"
                 recs.setdefault(uid, NodeRec(uid, K.PACKAGE, q, q, props={"stdlib": True} if q in _STDLIB else {},
                                              shared=True))  # fmt: skip

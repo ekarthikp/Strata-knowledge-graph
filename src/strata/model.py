@@ -44,6 +44,9 @@ class K:
     COMMIT = "commit"
     AUTHOR = "author"
     ISSUE = "issue"
+    COMPONENT = "component"  # an AUTOSAR software component type, or a module's configuration
+    PORT = "port"  # a port of a component
+    ELEMENT = "element"  # any other named element of a model file (its exact type is in props["ar"])
 
 
 class E:
@@ -75,13 +78,18 @@ class E:
     MODIFIES = "MODIFIES"
     CO_CHANGES = "CO_CHANGES"
     DEPENDS_ON = "DEPENDS_ON"
+    DECLARES = "DECLARES"  # a header declares a function defined in another file
+    CONNECTS = "CONNECTS"  # a connector wires a port to a port (AUTOSAR)
+    PROVIDES = "PROVIDES"  # a component offers an interface through a port
+    REQUIRES = "REQUIRES"  # a component needs an interface through a port
 
 
 ALL_KINDS = [v for k, v in vars(K).items() if k.isupper()]
 ALL_EDGE_TYPES = [v for k, v in vars(E).items() if k.isupper()]
 
 SYMBOL_KINDS = frozenset(
-    {K.CLASS, K.INTERFACE, K.ENUM, K.TYPE, K.FUNCTION, K.METHOD, K.VARIABLE, K.CONSTANT, K.FIELD}
+    {K.CLASS, K.INTERFACE, K.ENUM, K.TYPE, K.FUNCTION, K.METHOD, K.VARIABLE, K.CONSTANT, K.FIELD,
+     K.COMPONENT, K.PORT, K.ELEMENT}
 )
 CALLABLE_KINDS = frozenset({K.FUNCTION, K.METHOD})
 TYPE_KINDS = frozenset({K.CLASS, K.INTERFACE, K.ENUM, K.TYPE})
@@ -120,6 +128,10 @@ DEPENDENCY_EDGES = (
     E.FOREIGN_KEY,
     E.MENTIONS,
     E.DOCUMENTS,
+    E.DECLARES,
+    E.CONNECTS,
+    E.PROVIDES,
+    E.REQUIRES,
 )
 
 ORIGINS = ("extracted", "resolved", "inferred", "history")

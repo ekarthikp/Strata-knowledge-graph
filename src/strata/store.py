@@ -71,7 +71,7 @@ _KIND_RANK = {
     K.CLASS: 0, K.INTERFACE: 0, K.FUNCTION: 1, K.METHOD: 1, K.TABLE: 1, K.MODULE: 2, K.ENUM: 2,
     K.TYPE: 2, K.DOCUMENT: 3, K.DATASOURCE: 3, K.CONSTANT: 3, K.VARIABLE: 4, K.FIELD: 4,
     K.COLUMN: 4, K.SECTION: 5, K.FILE: 5, K.DIR: 6, K.REPO: 6, K.CHUNK: 7, K.PACKAGE: 8,
-    K.EXTERNAL: 9, K.COMMIT: 9, K.AUTHOR: 9, K.ISSUE: 9,
+    K.EXTERNAL: 9, K.COMMIT: 9, K.AUTHOR: 9, K.ISSUE: 9, K.COMPONENT: 0, K.PORT: 2, K.ELEMENT: 5,
 }  # fmt: skip
 
 
@@ -380,6 +380,8 @@ class Store:
         add(self.db.execute(sel + "uid=?", (ref,)), 0)
         if not found:
             add(self.db.execute(sel + "qname=? LIMIT 200", (ref,)), 1)
+        if not found and ref.startswith("/") and "." not in ref:  # an AUTOSAR path: /Components/Sensor/Run
+            add(self.db.execute(sel + "qname=? AND lang='arxml' LIMIT 50", (ref.strip("/").replace("/", "."),)), 1)
         # `src/intake.py:upload_meta`, `src/intake.py::Class.method` - a path, then the symbol inside it
         pm = re.match(r"^(?:\./)?([^:\s]+\.\w+):{1,2}([A-Za-z_$][\w$.]*)$", ref)
         if not found and pm:

@@ -71,6 +71,7 @@ Follow this order. Stop as soon as you have what the task needs.
 | Where is a name used | `strata refs <name>` | every occurrence, already attributed to its function and labelled call / import / definition / mention. Use it instead of grep plus reading files to see what each hit is inside. |
 | What is at a line | `strata where path/file.py:120 other.py:44` | the function or class each location is inside |
 | Who touches a table | `strata users <table>` | functions whose SQL reads or writes it, then any other code that mentions it |
+| How files are connected | `strata connections <file>` / `strata connections <file> <other>` | one file: the files it uses and the files that use it, with the line behind each link (calls, includes, a header declaring a function, shared tables, AUTOSAR ports). Two files: the links in both directions, or the shortest chain of files that joins them, and what both depend on |
 | Other relations | `strata neighbors <ref> -t INHERITS --dir in` | any edge type, one line per neighbour; `--json` for the full records |
 | Multi-hop | `strata traverse <ref> -t CALLS --depth 4 --dir out` | closure by depth |
 | Connect | `strata path <a> <b>` | how two things relate, across code, docs and data |
@@ -196,6 +197,13 @@ kg.query('MATCH (c:class)-[:INHERITS*1..6]->(b {name:"Field"}) RETURN count(DIST
 - Cite locations as `path:line` so the user can open them.
 - For impact and refactor questions, give the counts (direct dependents, transitive, tests, files) and name the few that matter most, then offer the full list.
 - State uncertainty plainly when a conclusion rests on low-confidence edges or on the absence of edges.
+
+## C, C++, Java and AUTOSAR projects
+
+- C and C++ are read without a preprocessor: a function defined once per `#if` branch gets an edge to every branch, `#define a b` aliases and calls inside macro bodies are followed, names built by token pasting are not. `DECLARES` links a header to the definitions it declares.
+- A `.h` file is treated as C++ when its content is C++.
+- AUTOSAR ARXML elements are addressed by path: `strata show /Components/SpeedSensor/SpeedOut`. Useful edges: port `PROVIDES` / `REQUIRES` interface, port `CONNECTS` port, event `CALLS` runnable, runnable `READS` / `WRITES` data element, runnable `CALLS` the C function named by its SYMBOL, C function `READS` / `WRITES` / `CALLS` through `Rte_` APIs. `strata callers <C function>` therefore shows the runnable that triggers it, and `strata traverse <event> --depth 3` walks from a timing event into the C code.
+- An element split over several ARXML files is several nodes tied with `SAME_AS`; a reference to a file that is not indexed ends at an external node that keeps the path.
 
 ## Known limits
 

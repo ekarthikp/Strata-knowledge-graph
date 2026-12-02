@@ -57,7 +57,10 @@ Python 3.10+. Tested on 3.10, 3.11 and 3.13. Extras: `code` (tree-sitter), `docs
 | Any git remote | `https://…`, `git@…`, `ssh://…` (uses your own `git` and credentials) | plus commits, authors, issue references, co-change coupling |
 | Python | `ast` + scope / type analysis | modules, classes, functions, methods, fields, constants; calls, inheritance, overrides, reads / writes, decorators, raises, type uses |
 | Rust | tree-sitter + a Cargo-aware resolver | definitions, containment, calls, trait implementations, imports; plus crate and module paths, field / local / return types for method calls, calls inside macro arguments |
-| 38 other languages | tree-sitter tags (JS, TS, Java, Go, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, …) | definitions, containment, calls, inheritance, imports with bindings |
+| C, C++ | tree-sitter + a resolver that knows headers, linkage and macros | functions wherever they are defined (out-of-line `Shape::area`, old-style definitions), headers that declare them (`DECLARES`), `static` and anonymous-namespace visibility, `#define open ffopen` aliases and calls made inside macro bodies, receivers typed through fields, locals, `new` and smart pointers, overloads chosen by argument count and type. A `.h` file is read as C++ when its content is C++. AUTOSAR compiler-abstraction macros (`FUNC(void, SWC_CODE) Run(void)`) are understood |
+| Java | tree-sitter + a resolver that knows packages, imports and declared types | calls bound through the declared type of fields, parameters, locals and `var`, through return types (`token.source().close()`), inherited and enclosing-class members, static imports; overloads chosen by argument count and type; a call on a JDK or library type is never bound to an in-repo method of the same name |
+| AUTOSAR ARXML | streaming XML reader | software components, ports, interfaces, data elements, operations, runnables, events, compositions, connectors, signals / PDUs / frames, ECU configuration containers with their parameter values; ports `PROVIDES` / `REQUIRES` interfaces, connectors wire ports (`CONNECTS`), events trigger runnables, runnables read / write data elements and call operations - **and each runnable is tied to the C function that implements it**, each `Rte_Read_…` / `Rte_Write_…` / `Rte_Call_…` in C to the port and data element it goes through. Elements split over several files, relative references and references to files that are not indexed are handled |
+| 35 other languages | tree-sitter tags (JS, TS, Go, C#, Ruby, PHP, Kotlin, Swift, Scala, …) | definitions, containment, calls, inheritance, imports with bindings |
 | SCIP index (`index.scip`, `--scip`) | scip-typescript, scip-python, scip-java, rust-analyzer, scip-go, scip-clang … | compiler-grade targets for every reference, external symbols with package and version, `implements` / `overrides` |
 | Markdown, reST, HTML, text, PDF, DOCX, notebooks | built-in parsers | section tree, passages, links, mentions of symbols / tables / columns |
 | CSV / TSV, Excel, JSON / JSONL, Parquet, ORC, Feather, SQLite | profiling, no data copied | tables, columns, types, null ratio, cardinality, foreign keys, sheet formula lineage |
@@ -80,6 +83,7 @@ claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 | `kg_overview` | orient: sources, languages, areas, most central symbols, entry points, tables, docs |
 | `kg_search` | exact symbol lookup + BM25 + vectors, ranked with graph importance |
 | `kg_node` | location, signature, docstring, source, grouped relations |
+| `kg_connections` | how a file is connected to other files (calls, includes, declarations, shared tables, AUTOSAR ports), with the line behind each link; for two files, the links between them or the chain of files that joins them |
 | `kg_neighbors` | callers, callees, subclasses, readers of a table |
 | `kg_traverse` | multi-hop closure; each result carries the path that reached it |
 | `kg_paths` | k shortest paths between two things, across domains |
@@ -100,6 +104,9 @@ strata callers src/intake.py:upload_meta --depth 2  # who calls it: one line per
 strata refs upload_meta                            # every occurrence, attributed to its function (grep, labelled)
 strata where api/jobs.py:263 tests/test_x.py:44    # which function each line is inside
 strata users document_jobs                         # functions whose SQL touches a table
+strata connections src/SpeedSensor.c               # the files it uses and the files that use it, each with the evidence
+strata connections src/Controller.c src/SpeedSensor.c   # how two files are connected: links, or the chain between them
+strata show /Components/SpeedSensor/SpeedOut       # AUTOSAR elements are addressed by their path
 strata search "where are sessions signed"
 strata show Flask.wsgi_app
 strata traverse flask.app.Flask.wsgi_app -t CALLS --depth 3
@@ -216,6 +223,22 @@ The first-version TypeScript column is the code as originally released. An earli
 
 What changed: Cargo workspace crates and the `mod` tree are resolved as paths (`crate::`, `super::`, `other_crate::`, `[[bin]] path`, `pub use` facades) instead of file-name suffixes; struct, tuple-struct, parameter and `let` types are read, and return types are followed through chains (`Builder::new().x()?.y()`); calls inside macro arguments (`assert_eq!(f(x), ..)`) are seen; a bare `f()` is never bound to a method; a name with a known external type is never bound to an in-repo look-alike. Caveats: the resolver was developed against this same repository, so these are not held-out numbers; owners are matched by type name; the remaining misses are loop variables, closure parameters, generic parameters and pattern bindings, which need real type inference.
 
+**C, C++ and Java are checked against clang and javac.** `benchmarks/clang_oracle.py` reads clang's syntax tree, where every call is bound to a declaration; `benchmarks/JavacCalls.java` asks javac the same. Nothing is linked or run. Both columns use the same scorer; "before" is the generic rules of the previous release.
+
+| `CALLS` precision / recall | calls | before | now |
+|---|---|---|---|
+| C: cfitsio + zlib (71 files) - developed against | 4,319 | 1.00 / 0.89 | 1.00 / 0.99 |
+| C: expat - not looked at while developing | 266 | 1.00 / 0.89 | 1.00 / 0.92 |
+| C: pcre2 - not looked at while developing | 173 | 1.00 / 0.39 | 1.00 / 0.40 |
+| C++: Anti-Grain Geometry (156 files, template-heavy) - developed against | 1,560 | 0.90 / 0.32 | 0.98 / 0.81 |
+| C++: ttconv (3 files) - not looked at while developing | 85 | 1.00 / 0.61 | 1.00 / 0.98 |
+| Java: gson, main sources (81 files) - developed against | 1,300 | 0.92 / 0.69 | 0.99 / 0.97 |
+| Java: gson, tests and side modules (139 files) - not looked at while developing | 4,631 | 0.79 / 0.32 | 0.98 / 0.97 |
+
+How to read it. Precision counts only edges the compiler can confirm or refute: an edge in code under an `#if` it did not take, or in a template it never instantiated, has nothing to be compared with and is left out (44 edges on cfitsio, 620 on Anti-Grain Geometry, 3 on gson). A function written once per `#if` branch counts as one function, and Strata links a call to every branch. Constructors and overloaded operators are in neither list. The samples are libraries that were already on the test machine, so two of the held-out ones are small. **pcre2 is the honest failure**: it builds its function names by token pasting (`PRIV(valid_utf)(…)`), which only a preprocessor can undo; expect the same from any code base that names functions through macros. C++ recall is bounded by templates: a call on a value whose type is a template parameter has no answer until the template is instantiated.
+
+What changed for these languages: `.h` files that contain C++ are parsed as C++ (before, every header was parsed as C and most classes in header-only code were lost); function definitions are found under any declarator and attached to their class when defined out of line; receivers are typed from declarations; overloads are told apart; a `static` function is invisible from other files; macro aliases and macro bodies are followed; Java no longer binds a bare name by directory or by uniqueness.
+
 References bound without a compiler index: Flask 85%, Django 78% (down from 92% and 79%: the difference is the guesses that were removed). With an index, every reference the compiler resolves is bound, including calls into dependencies: on `got`, 4,546 call edges to external symbols versus 1,321 without.
 
 ### File localisation, replayed from git history
@@ -249,14 +272,16 @@ Other honest details: ranking settings were chosen on 62 tasks from 8 repositori
 
 ## Limits you should know about
 
-- **Without a SCIP index, non-Python resolution is heuristic.** Against a compiler, calls reach 0.91 precision / 0.85 recall on TypeScript and 0.99 / 0.83 on Rust (one repository each, and the Rust resolver was tuned on that repository). Go and Java use the generic rules and are unmeasured. Generate a SCIP index (one command for most languages) when the edges have to be exact.
+- **Without a SCIP index, non-Python resolution is heuristic.** Against a compiler, calls reach 0.91 precision / 0.85 recall on TypeScript, 0.99 / 0.83 on Rust, and 0.98 - 1.00 precision with 0.81 - 0.99 recall on C, C++ and Java (see the table above for which samples were held out; one to three code bases per language). Go uses the generic rules and is unmeasured. Generate a SCIP index (one command for most languages) when the edges have to be exact.
+- **C and C++ are read without a preprocessor.** Strata does not know which `#if` branch your build takes, so it links to every variant of a function, and it cannot see through macros that build names (`PREFIX##name`) or that hide a function signature (other than AUTOSAR's `FUNC` / `P2VAR` family, which it knows). Calls through function pointers have no target. Template code is resolved only as far as the written types go.
+- **ARXML support was built from the AUTOSAR schema's conventions and tested on small models**: a model written for the tests and the sample files of the open-source `autosarfactory` library (16 files). No production ECU extract was available, so behaviour and speed on files of hundreds of megabytes are untested. Connectors are recorded between the ports of component *types*: two instances of one type share those edges. `Rte_` calls are matched to ports by name, using the component whose runnable symbol is defined in the same C file.
 - **No-model localisation tops out near 50% top-1 on SWE-bench Lite.** That is embedding-retriever territory, well short of LLM agents (77%+). Use `locate` to hand an agent its starting points, not as the final answer.
 - **SCIP was exercised with scip-typescript and scip-python only.** The reader handles the format generally, but other indexers are untested. A Python index built in an environment where the project is also *installed* reports in-repo symbols as external; Strata maps those back, which worked on Flask and may not on every layout.
 - **Global passes re-run on every change.** Parsing is incremental, but symbol resolution and linking are recomputed over all references (4 – 6 s on Django). Fine per commit, slow per keystroke.
 - **The default embedder is lexical, not semantic, and measurably adds nothing over BM25.** It is a feature-hashing embedder that needs no model. Plug in a real one with `--embedder st:<model>` or `--embedder module:function`; I could not download a model in my test environment, so that path is unexercised.
 - **Single-node storage.** One SQLite file with an in-memory CSR snapshot for traversal. It was exercised to 90k nodes / 334k edges; it is not a clustered database and makes no attempt to be one. `strata export` moves the graph into Neo4j or anything else.
 - **Object stores and non-SQLite databases** go through fsspec and SQLAlchemy and were tested against fsspec's in-memory filesystem and SQLite URLs only. I had no S3 bucket or Postgres to point at.
-- **Not everything wired is exercised.** Tests and real-repo runs cover Python, TypeScript, JavaScript, Go, Java and Rust; the other languages use the same code path but I did not run them. Hudi, ORC, Feather and gzipped CSV are implemented and untested.
+- **Not everything wired is exercised.** Tests and real-repo runs cover Python, TypeScript, JavaScript, Go, Java, C, C++ and Rust; the other languages use the same code path but I did not run them. Hudi, ORC, Feather and gzipped CSV are implemented and untested.
 - **`kg_architecture` is a map, not a verified decomposition.** The components come from community detection on the dependency graph and were checked by eye on Flask and Django, not against a labelled architecture.
 - **Scanned PDFs** are flagged (`no_text_layer`) and not OCR'd. Images, audio and video are not ingested.
 - **Example values** from data files are stored in the graph (skipped for columns whose name looks sensitive). Use `--no-samples` to store none.

@@ -195,6 +195,19 @@ class Strata:
         """Functions whose SQL reads or writes ``table``, plus other places that mention it."""
         return self.structure.table_users(table, tests, check)
 
+    def connections(self, file: str, other: str | None = None, limit: int = 12) -> dict:
+        """How a file is connected to the rest (what it uses, what uses it, each with the evidence),
+        or how two files are connected: direct links, the shortest chain, and what both depend on."""
+        from .structure import Connections
+
+        c = getattr(self, "_connections", None)
+        if c is None:
+            c = self._connections = Connections(self)
+        try:
+            return c.between(file, other, limit=max(limit, 20)) if other else c.of(file, limit)
+        except LookupError as exc:
+            raise NotFound(str(exc)) from None
+
     def code_map(self, source: str | None = None) -> dict:
         """Data behind ``strata map``: a reading order, the areas and their dependencies, and findings."""
         from .viz import build_map

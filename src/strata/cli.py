@@ -103,6 +103,12 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--no-tests", action="store_true")
     a.add_argument("--json", action="store_true")
 
+    a = sub.add_parser("connections", help="how a file is connected to other files - or how two files are connected")
+    a.add_argument("file")
+    a.add_argument("other", nargs="?", help="a second file: show the links between the two, or the chain that joins them")
+    a.add_argument("--limit", type=int, default=12, help="evidence lines per connected file")
+    a.add_argument("--json", action="store_true")
+
     a = sub.add_parser("path", help="how two nodes are connected")
     a.add_argument("a")
     a.add_argument("b")
@@ -226,6 +232,9 @@ def main(argv: list[str] | None = None) -> int:
                     f.write(render_map(data))
                 print(f"{args.out}: {len(data['steps'])} steps to start with, {len(data['areas'])} areas, "
                       f"{len(data['findings'])} findings. Open it in a browser.")
+        elif args.cmd == "connections":
+            res = kg.connections(args.file, args.other, limit=args.limit)
+            _print(_plain(res)) if args.json else print(structure.render_connections(res))
         elif args.cmd == "users":
             res = kg.table_users(args.table, tests=not args.no_tests)
             _print(_plain(res)) if args.json else print(structure.render_table_users(res))

@@ -32,6 +32,7 @@ that name has already been run over the indexed files and every matching line is
 (calls, imports, uses as a value, look-alikes), so a second grep can only return the same lines:
   who calls X / callers of callers  -> kg_callers        where is name N used, and inside which function -> kg_refs
   which function is at file:line    -> kg_where          which functions touch table T                  -> kg_table_users
+  how is file A connected to others, or to file B (calls, includes, declarations, tables, ports) -> kg_connections
 
 Typical flow otherwise: kg_overview (and kg_architecture) once to orient -> kg_locate for an issue or kg_search for a
 name -> kg_context for a task-sized bundle of the relevant source -> kg_traverse / kg_paths / kg_impact for structure ->
@@ -115,6 +116,15 @@ TOOLS: list[dict[str, Any]] = [
      "inputSchema": {"type": "object", "required": ["table"], "properties": {
          "table": _s("Table name"),
          "include_tests": {"type": "boolean", "description": "Include test files (default true)"}}}},
+    {"name": "kg_connections",
+     "description": "How files are connected. One file: the files it uses and the files that use it, each with the "
+                    "evidence (`path:line  f calls g`, includes, declarations, shared tables, AUTOSAR ports). Two "
+                    "files: the links in both directions, or - when there is none - the shortest chain of files "
+                    "that joins them, and what both depend on.",
+     "inputSchema": {"type": "object", "required": ["file"], "properties": {
+         "file": _s("File path (or a symbol: its file is used)"),
+         "other": _s("Optional second file"),
+         "limit": _i("Evidence lines per connected file", 12)}}},
     {"name": "kg_neighbors",
      "description": "Direct relationships of a node, grouped as '<TYPE> out' / '<TYPE> in' with totals. "
                     "Use for callers ('CALLS in'), callees ('CALLS out'), subclasses ('INHERITS in'), readers of a table.",
@@ -196,6 +206,8 @@ class Server:
             "kg_where": lambda p: structure.render_where(a.where(*p["locations"])),
             "kg_table_users": lambda p: structure.render_table_users(
                 a.table_users(p["table"], tests=bool(p.get("include_tests", True)))),
+            "kg_connections": lambda p: structure.render_connections(
+                a.connections(p["file"], p.get("other"), int(p.get("limit", 12)))),
             "kg_neighbors": lambda p: a.neighbors(p["ref"], p.get("types"), p.get("direction", "both"),
                                                   int(p.get("limit", 25)), float(p.get("min_conf", 0.0))),
             "kg_traverse": lambda p: a.traverse(p["ref"], p.get("types"), p.get("direction", "out"),

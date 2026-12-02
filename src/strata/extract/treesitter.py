@@ -24,6 +24,7 @@ from typing import Any
 from ..model import E, Extraction, K, RefRec
 from ..textutil import clip
 from .base import FileCtx, looks_like_sql
+from .typed import OWN_TAGS, _split_scope, autosar_mask, c_functions, c_type_name, java_generics, java_type_name, param_types, typed_calls, _params
 
 EXT_LANG = {
     ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
@@ -123,9 +124,10 @@ def _load(lang: str):
     if lang in ("typescript", "tsx") and (not q or "function_declaration" not in q):
         q = _TS_FALLBACK_TAGS  # older grammar packs ship only the TS-specific additions
     query = None
-    if lang == "rust":
+    own = _RUST_TAGS if lang == "rust" else OWN_TAGS.get(lang)
+    if own:
         try:
-            return parser, ts.Query(language, _RUST_TAGS), ts
+            return parser, ts.Query(language, own), ts
         except Exception:
             pass  # a grammar too old for this query: fall back to whatever the pack ships
     if q:
@@ -134,6 +136,13 @@ def _load(lang: str):
         except Exception:
             query = ts.Query(language, _TS_FALLBACK_TAGS) if lang in ("typescript", "tsx") else None
     return parser, query, ts
+
+
+@lru_cache(maxsize=None)
+def _language(lang: str):
+    import tree_sitter_language_pack as pack
+
+    return pack.get_language(lang)
 
 
 # --------------------------------------------------------------------- imports
@@ -552,11 +561,36 @@ def _owner_type(node, data: bytes, lang: str) -> str | None:
     return None
 
 
+_CPP_HINT = re.compile(rb"^[ \t]*(?:class|namespace|template)\b[^;\n]*$|^[ \t]*(?:public|private|protected)[ \t]*:"
+                       rb"|\bstd::|^[ \t]*#[ \t]*include[ \t]*<[a-z_]+>|^[ \t]*using[ \t]+namespace\b", re.M)
+_OBJC_HINT = re.compile(rb"^[ \t]*@(?:interface|protocol|implementation)\b|^[ \t]*#[ \t]*import\b", re.M)
+
+
+def header_language(data: bytes) -> str:
+    """A ``.h`` file is C unless it reads as C++ or Objective-C."""
+    head = data[:200_000]
+    if _OBJC_HINT.search(head):
+        return "objc"
+    return "cpp" if _CPP_HINT.search(head) else "c"
+
+
+def _takes(d: dict, call) -> bool:
+    """Whether definition ``d`` accepts as many arguments as ``call`` passes."""
+    np = d["rec"].props.get("np")
+    args = call.child_by_field_name("arguments")
+    if not np or args is None:
+        return True
+    n = len(args.named_children)
+    return np[0] <= n and (np[1] < 0 or n <= np[1])
+
+
 def extract(ctx: FileCtx) -> Extraction:
     lang = EXT_LANG.get(ctx.ext, "")
+    data = ctx.read_bytes()
+    if ctx.ext == ".h":
+        lang = header_language(data)
     fam = FAMILY.get(lang, lang)
     ex = Extraction(extractor=f"treesitter:{lang}")
-    data = ctx.read_bytes()
     nlines = data.count(b"\n") + 1
     modpath = ctx.relpath.rsplit(".", 1)[0].replace("/", ".")
     fprops: dict[str, Any] = {"loc": nlines}
@@ -574,7 +608,9 @@ def extract(ctx: FileCtx) -> Extraction:
         return ex
     if query is None:
         return ex
-    tree = parser.parse(data)
+    # (AUTOSAR sources are parsed with their compiler-abstraction macros spelled out; all text
+    # shown to the user still comes from the file as written)
+    tree = parser.parse(autosar_mask(data) if lang in ("c", "cpp") else data)
     ignored: set[tuple[int, int]] = set()
     raw_defs: dict[tuple[int, int], tuple[int, str, Any, Any]] = {}
     raw_refs: list[tuple[str, Any, Any]] = []
@@ -606,6 +642,30 @@ def extract(ctx: FileCtx) -> Extraction:
         extra, rs_locals, rs_generics, rs_returns = _rust_extra(tree.root_node, data, seen)
         raw_refs.extend(extra)
 
+    overrides: dict[tuple[int, int], dict] = {}  # C/C++ function definitions found by walking the tree
+    macros: dict[str, dict] = {}
+    rx_by_call: dict[tuple[int, int], list] = {}
+    ax_by_call: dict[tuple[int, int], list] = {}
+    generics: set[str] = set()
+    if lang in ("c", "cpp"):
+        try:
+            cdefs, cprops, generics = c_functions(tree.root_node, data, lang, ts, _language(lang))
+        except Exception:
+            cdefs, cprops = [], {}
+        macros = cprops.pop("macros", {})
+        fprops.update(cprops)
+        for cd in cdefs:
+            span = (cd["node"].start_byte, cd["node"].end_byte)
+            raw_defs[span] = (_DEF_PRIO[cd["tag"]], cd["tag"], cd["name_node"], cd["node"])
+            overrides[span] = cd
+    if lang in ("cpp", "java"):
+        try:
+            if lang == "java":
+                generics = java_generics(tree.root_node, data, ts, _language(lang))
+            rx_by_call, ax_by_call = typed_calls(tree.root_node, data, lang, generics)
+        except Exception:
+            rx_by_call, ax_by_call = {}, {}
+
     uids = {ctx.uid}
 
     def mk_uid(local: str) -> str:
@@ -635,12 +695,15 @@ def extract(ctx: FileCtx) -> Extraction:
     for span, (_, tag, nn, node) in sorted(raw_defs.items(), key=lambda kv: (kv[0][0], -kv[0][1])):
         if (nn.start_byte, nn.end_byte) in ignored:
             continue
-        name = data[nn.start_byte : nn.end_byte].decode("utf-8", "replace")
+        ov = overrides.get(span)
+        name = ov["name"] if ov else data[nn.start_byte : nn.end_byte].decode("utf-8", "replace")
         if not name or len(name) > 200:
             continue
         kind = _DEF_KIND.get(tag)
         if kind is None:
             continue
+        if tag == "macro" and node.type == "preproc_def":
+            kind = K.CONSTANT  # `#define MAX 10` and `#define fits_open ffopen`: a name for a value
         one_line = node.start_point.row == node.end_point.row
         if tag == "module":
             if one_line or lang in ("go", "java", "kotlin"):
@@ -650,10 +713,13 @@ def extract(ctx: FileCtx) -> Extraction:
             stack.pop()
         parent = next((d for d in reversed(stack) if d["kind"] in _CONTAINERS and d["end"] >= span[1]), None)
         encl = stack[-1] if stack and stack[-1]["end"] >= span[1] else None
+        if lang == "c" and kind == K.FUNCTION and tag != "macro" and parent is not None \
+                and parent["kind"] in (K.FUNCTION, K.METHOD):
+            parent = None  # C has no nested functions: the "outer" one is a definition the parser ran past
         owner_name = None
         in_ns = parent is not None and bool(parent["rec"].props.get("namespace"))
         if (parent is None or in_ns) and kind in (K.METHOD, K.FUNCTION):
-            owner_name = _owner_type(node, data, lang)
+            owner_name = ov["owner"] if ov else _owner_type(node, data, lang)
             if owner_name:
                 kind = K.METHOD
                 if in_ns:  # `mod tests { impl Foo { fn f() } }`: the method belongs to Foo, not to the module
@@ -680,6 +746,23 @@ def extract(ctx: FileCtx) -> Extraction:
             props["macro"] = True
         if tag == "constructor":
             props["constructor"] = True
+        if ov:
+            props.update(ov["props"])
+        if tag == "macro" and name in macros:
+            props.update(macros[name])
+        if lang == "java" and kind == K.METHOD:
+            lo, hi = _params(node.child_by_field_name("parameters"))
+            props["np"] = [lo, hi]
+            if hi != 0:
+                props["pt"] = param_types(node.child_by_field_name("parameters"), data, lang, generics)
+            ret = java_type_name(node.child_by_field_name("type"), data, generics)
+            if ret:
+                props["ret"] = ret
+        if lang in ("java", "cpp", "c") and kind in (K.FIELD, K.CONSTANT, K.VARIABLE) and tag != "macro":
+            tnode = node.child_by_field_name("type")
+            ty = (java_type_name if lang == "java" else c_type_name)(tnode, data, generics) if tnode is not None else None
+            if ty and not (lang == "java" and tnode.type == "array_type"):
+                props["ty"] = ty
         if lang == "rust" and kind in (K.FUNCTION, K.METHOD):
             ret = rs_returns.get((node.start_byte, node.end_byte))
             if ret and ret[0] not in rs_generics:
@@ -747,9 +830,9 @@ def extract(ctx: FileCtx) -> Extraction:
         fnode.body = clip("\n".join(outline), 6000)
     starts = [d["start"] for d in defs]
     top_by_name: dict[str, dict] = {}
-    for d in defs:
-        if d["parent"] is None:
-            top_by_name.setdefault(d["name"], d)
+    top_defs = [d for d in defs if d["parent"] is None]
+    for d in top_defs:
+        top_by_name.setdefault(d["name"], d)
 
     def enclosing(byte: int) -> dict | None:
         i = bisect.bisect_right(starts, byte) - 1
@@ -806,9 +889,15 @@ def extract(ctx: FileCtx) -> Extraction:
             qm = _QUAL.search(pre)
             if qm:
                 qual = re.sub(r"\s*(?:\?\.|::|->)\s*|\s*\.\s*", ".", qm.group(1))
-                is_path = lang == "rust" and pre.rstrip().endswith("::")
+                is_path = lang in ("rust", "cpp") and pre.rstrip().endswith("::")
             elif re.search(r"(?:\?\.|\.|::|->)\s*$", pre):
                 qual = "?"  # called on an expression (`a.b().c()`): receiver unknown, never unqualified
+        if lang == "cpp" and rtype == E.CALLS and node.type == "call_expression":
+            fnode_ = node.child_by_field_name("function")
+            if fnode_ is not None and fnode_.type == "qualified_identifier":
+                # `pod_allocator<T>::deallocate(..)`, `detail::math::hypot2(..)`: the scope, template arguments dropped
+                scope = _split_scope(data[fnode_.start_byte : fnode_.end_byte].decode("utf-8", "replace"))[:-1]
+                qual, is_path = (".".join(scope) or "?"), True
         cands: list[list[Any]] = []
         cls = enclosing_class(enc)
         if lang == "rust":
@@ -827,6 +916,15 @@ def extract(ctx: FileCtx) -> Extraction:
             is_macro_call = "macro" in node.type
             if hit is not None and is_macro_call and not hit["rec"].props.get("macro"):
                 hit = None
+            if hit is not None and lang in ("c", "cpp", "java"):
+                sibs = cls["members"] if (cls is not None and hit["parent"] is cls) else top_defs
+                if hit["rec"].props.get("macro"):
+                    hit = None  # a macro stands for other code: the resolver follows it
+                elif lang != "c" and (sum(1 for m in sibs if m["name"] == name) > 1 or not _takes(hit, node)):
+                    hit = None  # overloads, here or defined out of line: the resolver picks by argument count
+                elif lang == "cpp" and hit["kind"] == K.METHOD and hit["parent"] is None \
+                        and (enc is None or enc.get("owner") != hit.get("owner")):
+                    hit = None  # `Shape::area` defined out of line is not what a bare `area()` elsewhere means
             if hit is not None and not (rtype != E.CALLS and hit is enc):
                 cands.append(["u", hit["uid"], 0.95 if qual else 0.9])
         props = {"lang": lang}
@@ -857,6 +955,18 @@ def extract(ctx: FileCtx) -> Extraction:
                 rx = ["field", rx, seg] if rx else None
             if rx and rx != ["self"]:
                 props["rx"] = rx
+        if tag == "class" and rtype == E.CALLS and lang in ("java", "cpp"):
+            props["new"] = True  # `new Shape(..)`: the name is a type
+        if rtype == E.CALLS and lang in ("java", "cpp", "c"):
+            args = node.child_by_field_name("arguments")
+            if args is not None:
+                props["argc"] = len(args.named_children)
+            rx = rx_by_call.get((node.start_byte, node.end_byte))
+            if rx is not None:
+                props["rx"] = rx
+            ax = ax_by_call.get((node.start_byte, node.end_byte))
+            if ax is not None:
+                props["ax"] = ax
         if cls is not None:
             props["cls"] = cls["uid"]
         cands.append(["g", name, 0.0])

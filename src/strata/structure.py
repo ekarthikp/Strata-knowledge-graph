@@ -558,3 +558,207 @@ def render_traverse(d: dict) -> str:
             out.append(f"depth {cur}:")
         out.append(_brief_line(it))
     return "\n".join(out)
+
+
+# ------------------------------------------------------------ file connections
+_VERB = {
+    "CALLS": "calls", "IMPORTS": "includes / imports", "INSTANTIATES": "creates", "INHERITS": "extends",
+    "IMPLEMENTS": "implements", "OVERRIDES": "overrides", "USES_TYPE": "uses type", "READS": "reads",
+    "WRITES": "writes", "REFERENCES": "refers to", "DECLARES": "declares", "TESTS": "tests",
+    "DOCUMENTS": "documents", "MENTIONS": "mentions", "LINKS_TO": "links to", "PROVIDES": "provides",
+    "REQUIRES": "requires", "CONNECTS": "is wired to", "SAME_AS": "is another part of", "DECORATED_BY": "is decorated by",
+    "RAISES": "raises", "USES_COLUMN": "uses column", "DERIVES_FROM": "derives from", "FOREIGN_KEY": "has a key into",
+}  # fmt: skip
+_SKIP_TYPES = ("CONTAINS", "AUTHORED", "MODIFIES", "CO_CHANGES", "DEPENDS_ON", "JOINABLE")
+
+
+class Connections:
+    """How files are connected: every edge that crosses from a symbol in one file to a symbol in another."""
+
+    def __init__(self, kg) -> None:
+        self.kg = kg
+        self.db = kg.store.db
+        self._adj: dict[tuple, set[tuple]] | None = None
+
+    def _file(self, ref: str):
+        from .model import FILE_KINDS
+
+        hits = self.kg.store.lookup(ref, kinds=FILE_KINDS, limit=5)
+        if not hits:
+            n = self.kg.resolve(ref)  # a symbol was named: its file
+            if n.path is None:
+                raise LookupError(f"{ref} is not in a file")
+            hits = self.kg.store.lookup(n.path, kinds=FILE_KINDS, limit=5)
+            hits = [h for h in hits if h.source_id == n.source_id] or hits
+        if not hits:
+            raise LookupError(f"no indexed file matches {ref!r}")
+        return hits[0]
+
+    def _links(self, f, outgoing: bool) -> list[tuple]:
+        """(type, own symbol, other symbol, other path, other kind, line, confidence, count) for one direction."""
+        a, b = ("s", "d") if outgoing else ("d", "s")
+        skip = ",".join("?" * len(_SKIP_TYPES))
+        q = (f"SELECT e.type, {a}.name, {a}.kind, {b}.name, {b}.kind, {b}.path, {b}.qname, e.line, e.confidence, e.count, "
+             f"{a}.start_line FROM edges e JOIN nodes s ON s.id=e.src JOIN nodes d ON d.id=e.dst "
+             f"WHERE {a}.source_id=? AND {a}.path=? AND e.type NOT IN ({skip}) "
+             f"AND ({b}.path IS NULL OR {b}.path!=? OR {b}.source_id!=?)")  # fmt: skip
+        return self.db.execute(q, (f.source_id, f.path, *_SKIP_TYPES, f.path, f.source_id)).fetchall()
+
+    def _group(self, rows: list[tuple], outgoing: bool) -> list[dict]:
+        by: dict[str, dict] = {}
+        for etype, own, own_kind, other, other_kind, opath, oq, line, conf, count, own_line in rows:
+            key = opath or f"({other_kind}) {oq or other}"
+            if opath is None and other_kind not in ("table", "external", "package"):
+                continue
+            g = by.setdefault(key, {"file": key, "indexed": opath is not None, "links": 0, "kinds": {}, "evidence": []})
+            g["links"] += 1
+            g["kinds"][etype] = g["kinds"].get(etype, 0) + 1
+            file_level = own_kind in ("module", "file", "document", "datasource")
+            left = "(file)" if file_level else own
+            right = "(file)" if other_kind in ("module", "file", "document", "datasource") else other
+            g["evidence"].append({"type": etype, "from": left if outgoing else right, "to": right if outgoing else left,
+                                  "line": line or own_line, "confidence": round(conf or 0.0, 2)})  # fmt: skip
+        out = sorted(by.values(), key=lambda g: (-g["indexed"], -g["links"], g["file"]))
+        for g in out:
+            g["evidence"].sort(key=lambda e: (-e["confidence"], e["type"], e["line"] or 0))
+        return out
+
+    def of(self, ref: str, limit: int = 12) -> dict:
+        f = self._file(ref)
+        uses = self._group(self._links(f, True), True)
+        used = self._group(self._links(f, False), False)
+        for lst in (uses, used):
+            for g in lst:
+                g["more"] = max(0, len(g["evidence"]) - limit)
+                g["evidence"] = g["evidence"][:limit]
+        return {"file": f.path, "uses": uses, "used_by": used}
+
+    def _adjacency(self) -> dict[tuple, set[tuple]]:
+        if self._adj is None:
+            adj: dict[tuple, set[tuple]] = defaultdict(set)
+            skip = ",".join("?" * len(_SKIP_TYPES))
+            for sa, pa, sb, pb in self.db.execute(
+                    f"SELECT DISTINCT s.source_id, s.path, d.source_id, d.path FROM edges e JOIN nodes s ON s.id=e.src "
+                    f"JOIN nodes d ON d.id=e.dst WHERE e.type NOT IN ({skip}) AND s.path IS NOT NULL "
+                    f"AND d.path IS NOT NULL AND (s.path!=d.path OR s.source_id!=d.source_id)", _SKIP_TYPES):  # fmt: skip
+                adj[(sa, pa)].add((sb, pb))
+                adj[(sb, pb)].add((sa, pa))
+            self._adj = adj
+        return self._adj
+
+    def between(self, a: str, b: str, limit: int = 20, max_hops: int = 4) -> dict:
+        fa, fb = self._file(a), self._file(b)
+        if fa.id == fb.id:
+            raise LookupError("both references name the same file")
+        ab = [r for r in self._links(fa, True) if r[5] == fb.path]
+        ba = [r for r in self._links(fb, True) if r[5] == fa.path]
+        out: dict[str, Any] = {"a": fa.path, "b": fb.path, "a_uses_b": [], "b_uses_a": [], "shared": [], "chain": []}
+        for key, rows in (("a_uses_b", ab), ("b_uses_a", ba)):
+            g = self._group(rows, True)
+            if g:
+                out[key] = g[0]["evidence"][:limit]
+                out[key + "_total"] = g[0]["links"]
+        # what both lean on (a header, a table, a base class file) - often the real coupling
+        ua = {g["file"]: g for g in self._group(self._links(fa, True), True)}
+        ub = {g["file"]: g for g in self._group(self._links(fb, True), True)}
+        for k in sorted(set(ua) & set(ub), key=lambda k: -(ua[k]["links"] + ub[k]["links"])):
+            if k in (fa.path, fb.path) or not (ua[k]["indexed"] or k.startswith("(table)")):
+                continue
+            out["shared"].append({"file": k, "a": ua[k]["evidence"][0], "b": ub[k]["evidence"][0],
+                                  "a_links": ua[k]["links"], "b_links": ub[k]["links"]})  # fmt: skip
+        out["shared"] = out["shared"][:8]
+        if not ab and not ba:  # no direct link: the shortest chain of files between them
+            adj = self._adjacency()
+            start, goal = (fa.source_id, fa.path), (fb.source_id, fb.path)
+            prev: dict[tuple, tuple | None] = {start: None}
+            frontier = [start]
+            for _ in range(max_hops):
+                nxt = []
+                for cur in frontier:
+                    for nb in sorted(adj.get(cur, ())):
+                        if nb not in prev:
+                            prev[nb] = cur
+                            nxt.append(nb)
+                if goal in prev or not nxt:
+                    break
+                frontier = nxt
+            if goal in prev:
+                hops = []
+                cur: tuple | None = goal
+                while cur is not None:
+                    hops.append(cur)
+                    cur = prev[cur]
+                hops.reverse()
+                for x, y in zip(hops, hops[1:]):
+                    ev = self._edge_between(x, y)
+                    out["chain"].append({"from": x[1], "to": y[1], **ev})
+        return out
+
+    def _edge_between(self, x: tuple, y: tuple) -> dict:
+        skip = ",".join("?" * len(_SKIP_TYPES))
+        for (sa, pa), (sb, pb), fwd in ((x, y, True), (y, x, False)):
+            r = self.db.execute(
+                f"SELECT e.type, s.name, s.kind, d.name, d.kind, e.line, e.confidence FROM edges e JOIN nodes s ON s.id=e.src "
+                f"JOIN nodes d ON d.id=e.dst WHERE s.source_id=? AND s.path=? AND d.source_id=? AND d.path=? "
+                f"AND e.type NOT IN ({skip}) ORDER BY e.confidence DESC LIMIT 1", (sa, pa, sb, pb, *_SKIP_TYPES)).fetchone()  # fmt: skip
+            if r:
+                fl = ("module", "file", "document", "datasource")
+                return {"type": r[0], "symbol": "(file)" if r[2] in fl else r[1], "target": "(file)" if r[4] in fl else r[3],
+                        "line": r[5], "confidence": round(r[6] or 0.0, 2), "forward": fwd}  # fmt: skip
+        return {}
+
+
+def _ev_line(e: dict, here: str) -> str:
+    verb = _VERB.get(e["type"], e["type"].lower())
+    loc = f"{here}:{e['line']}" if e.get("line") else here
+    conf = "" if e["confidence"] >= 0.8 else f"  (confidence {e['confidence']})"
+    return f"    {loc}  {e['from']} {verb} {e['to']}{conf}"
+
+
+def _kinds(kinds: dict[str, int]) -> str:
+    return ", ".join(f"{n} {_VERB.get(t, t.lower())}" for t, n in sorted(kinds.items(), key=lambda kv: -kv[1]))
+
+
+def render_connections(res: dict) -> str:
+    if "a" in res:
+        return _render_between(res)
+    f = res["file"]
+    lines = [f"{f} uses {sum(1 for g in res['uses'] if g['indexed'])} files, is used by {len(res['used_by'])}"]
+    for title, key, here_is_self in (("uses", "uses", True), ("used by", "used_by", False)):
+        groups = res[key]
+        if not groups:
+            continue
+        lines.append(f"{title}:")
+        for g in groups:
+            lines.append(f"  {g['file']}  - {_kinds(g['kinds'])}")
+            for e in g["evidence"]:
+                lines.append(_ev_line(e, f if here_is_self else (g["file"] if g["indexed"] else f)))
+            if g.get("more"):
+                lines.append(f"    ... {g['more']} more")
+    if len(lines) == 1:
+        lines.append("  nothing in the graph links this file to another")
+    return "\n".join(lines)
+
+
+def _render_between(res: dict) -> str:
+    a, b = res["a"], res["b"]
+    lines: list[str] = []
+    for key, x, y in (("a_uses_b", a, b), ("b_uses_a", b, a)):
+        ev = res.get(key) or []
+        if ev:
+            lines.append(f"{x} -> {y}: {res.get(key + '_total', len(ev))} links")
+            lines += [_ev_line(e, x) for e in ev]
+    if not lines:
+        lines.append(f"no direct link between {a} and {b}")
+    if res["chain"]:
+        lines.append(f"shortest chain ({len(res['chain'])} steps):")
+        for h in res["chain"]:
+            verb = _VERB.get(h.get("type", ""), "is linked to")
+            src, dst = (h["from"], h["to"]) if h.get("forward", True) else (h["to"], h["from"])
+            where = f"{src}:{h['line']}" if h.get("line") else src
+            lines.append(f"    {where}  {h.get('symbol', '')} {verb} {h.get('target', '')}  ({dst})")
+    if res["shared"]:
+        lines.append("both depend on:")
+        for s in res["shared"]:
+            lines.append(f"  {s['file']}  ({s['a_links']} links from the first, {s['b_links']} from the second)")
+    return "\n".join(lines)

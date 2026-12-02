@@ -38,6 +38,8 @@ def pick(relpath: str) -> str | None:
     ext = low[low.rfind(".") :] if "." in low else ""
     if ext in (".py", ".pyi"):
         return "python"
+    if ext == ".arxml":
+        return "arxml"
     if ext in _DATA:
         return _DATA[ext]
     if ext in _DOC:
@@ -69,6 +71,10 @@ def run(key: str, ctx: FileCtx) -> Extraction:
             from . import data
 
             return getattr(data, f"extract_{key}")(ctx)
+        if key == "arxml":
+            from . import arxml
+
+            return arxml.extract(ctx)
         if key == "sql":
             from . import sql
 
