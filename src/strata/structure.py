@@ -894,8 +894,7 @@ def render_impact(d: dict, top: int = 10) -> str:
                    + (" ..." if len(by_file) > 6 else ""))
         if s.get("tests_found_past_depth"):
             out.append(f"  ({s['tests_found_past_depth']} of them reach it in more than {s.get('max_depth')} calls, through"
-                       " test helpers, fixtures or base classes; every test file: --full)")
-        out.extend("  " + dep(r) for r in tests[:top])
+                       " test helpers, fixtures or base classes)")
         tf = d.get("test_files") or []
         if len(tf) > 1:
             shown = tf if top >= 1000 else tf[:max(top, 15)]
@@ -903,7 +902,9 @@ def render_impact(d: dict, top: int = 10) -> str:
             out.extend(f"  {t['path']}  ({t['tests']} test{'s' if t['tests'] != 1 else ''}, {t['distance']} call"
                        f"{'s' if t['distance'] != 1 else ''} away)" for t in shown)
             if len(shown) < len(tf):
-                out.append(f"  ... {len(tf) - len(shown)} more (--full)")
+                out.append(f"  ... {len(tf) - len(shown)} more: strata tests <ref> lists every test file")
+        out.append("  nearest test methods:")
+        out.extend("  " + dep(r) for r in tests[:top])
     items("files to check", d.get("files", []),
           lambda r: f"{r['path']}  ({r['affected_symbols']} affected symbol{'s' if r['affected_symbols'] != 1 else ''})")
     items("docs to review", d.get("docs_to_review", []), lambda r: f"{r['loc']}  {r['name'][:70]}")

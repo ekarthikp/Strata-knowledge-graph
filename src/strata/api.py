@@ -550,12 +550,13 @@ class Strata:
                         "test_files": len({nd.path for _i, nd, _d, _c in tests if nd.path}),
                         "tests_found_past_depth": deep_tests,
                         "files": len(files), "docs": len(docs), "max_depth": depth, "min_confidence": min_conf},
+            # every test file, nearest first: what a person passes to the test runner. Kept ahead of the long
+            # per-method lists so it survives when a reader (or a tool's output cap) stops partway.
+            "test_files": [{"path": f, "tests": c, "distance": dmin} for f, (dmin, c) in
+                           sorted(_tf.items(), key=lambda kv: (kv[1][0], kv[0]))],
             "direct_dependents": render(direct, limit),
             "transitive_dependents": render(transitive, limit),
             "tests_to_run": render(tests, limit),
-            # every test file, nearest first: what a person passes to the test runner
-            "test_files": [{"path": f, "tests": c, "distance": dmin} for f, (dmin, c) in
-                           sorted(_tf.items(), key=lambda kv: (kv[1][0], kv[0]))],
             "files": [{"path": p, "affected_symbols": c} for p, c in files.most_common(25)],
             "docs_to_review": docs,
             "historically_coupled_files": cochange,
