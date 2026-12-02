@@ -56,6 +56,16 @@ C_FILES = {
         void log_line(const char *text) { helper(2); }
         char **split_words(const char *text) { return 0; }
     """,
+    "inc/fast.h": """
+        static int fast_add(int a, int b) { return a + b; }
+    """,
+    "src/proc.c": """
+        #include "fast.h"
+        typedef int Processor(int);
+        static Processor first, second;
+        static int first(int x) { return second(fast_add(x, 1)); }
+        static int second(int x) { return x; }
+    """,
     "src/main.c": """
         #include "api.h"
         int run(void) {
@@ -90,6 +100,10 @@ def test_c_calls_follow_macros_and_respect_static(ckg):
     assert ("open.c:ffopen", "open.c:helper") in calls and ("log.c:log_line", "log.c:helper") in calls
     assert not any(s == "main.c:run" and d.endswith(":helper") for s, d in calls)  # static: not visible from main.c
     assert ("main.c:legacy", "log.c:log_line") in calls        # an old-style definition is still a function
+    assert ("proc.c:first", "proc.c:second") in calls          # declared through a function typedef
+    assert ("proc.c:first", "fast.h:fast_add") in calls        # static, but in a header this file includes
+    kinds = dict(ckg.store.db.execute("SELECT name, kind FROM nodes WHERE path='src/proc.c'"))
+    assert kinds["second"] == "function"
 
 
 def test_c_header_declares_definitions(ckg):

@@ -1148,15 +1148,16 @@ class Resolver:
         """A bare name in C or C++: a function, a macro or a type - wherever the linker would find it."""
         sid = self.src_of[fid]
         pool = self._wanted(rtype, [i for i in self.g_name.get(("c", name), ()) if self.src_of.get(i) == sid])
+        inc = self._includes(fid)
         pool = [i for i in pool if i not in self.namespaces
                 and self.kind.get(self.parent.get(i, -1)) not in _CALLABLE          # defined inside a function
-                and (i not in self.c_static or self.file_of.get(i) == fid)]         # file-local elsewhere
+                and (i not in self.c_static or self.file_of.get(i) == fid           # file-local elsewhere -
+                     or self.file_of.get(i) in inc)]                                # unless in an included header
         if rtype == E.CALLS:  # a method is reached through an object, never by its bare name
             pool = [i for i in pool if self.kind[i] != K.METHOD or self.parent.get(i) in self.namespaces]
         if not pool:
             return []
         pool = self._fits(pool, argc)
-        inc = self._includes(fid)
         fdir = posixpath.dirname(self.path[fid] or "")
         tiers = (([i for i in pool if self.file_of.get(i) == fid], 0.9),
                  ([i for i in pool if self.file_of.get(i) in inc], 0.9),
@@ -1252,7 +1253,8 @@ class Resolver:
                 return [(m, 0.9, False)] if m is not None else []
             spaces = [i for i in self.g_name.get(("c", last), ()) if i in self.namespaces and self.src_of.get(i) == sid]
             cands = [m for n in spaces for m in self.ovl.get((n, name), ())]
-            cands = [i for i in cands if i not in self.c_static or self.file_of.get(i) == fid]
+            cands = [i for i in cands if i not in self.c_static or self.file_of.get(i) == fid
+                     or self.file_of.get(i) in self._includes(fid)]
             if cands:
                 cands = self._fits(cands, argc)
                 return one(cands, 0.9) or one(self._closest(fid, cands), 0.7)

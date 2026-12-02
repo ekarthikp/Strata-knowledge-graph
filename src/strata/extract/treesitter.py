@@ -642,6 +642,7 @@ def extract(ctx: FileCtx) -> Extraction:
         extra, rs_locals, rs_generics, rs_returns = _rust_extra(tree.root_node, data, seen)
         raw_refs.extend(extra)
 
+    c_fn_names: set[str] = set()  # C/C++: `static Processor f;` declares a function through a typedef
     overrides: dict[tuple[int, int], dict] = {}  # C/C++ function definitions found by walking the tree
     macros: dict[str, dict] = {}
     rx_by_call: dict[tuple[int, int], list] = {}
@@ -658,6 +659,8 @@ def extract(ctx: FileCtx) -> Extraction:
             span = (cd["node"].start_byte, cd["node"].end_byte)
             raw_defs[span] = (_DEF_PRIO[cd["tag"]], cd["tag"], cd["name_node"], cd["node"])
             overrides[span] = cd
+            if cd["tag"] == "function":
+                c_fn_names.add(cd["name"])
     if lang in ("cpp", "java"):
         try:
             if lang == "java":
@@ -731,6 +734,8 @@ def extract(ctx: FileCtx) -> Extraction:
             kind = K.METHOD
         if parent is not None and parent["kind"] in (K.FUNCTION, K.METHOD) and kind in (K.VARIABLE, K.CONSTANT, K.FIELD):
             continue  # locals
+        if kind == K.VARIABLE and parent is None and name in c_fn_names:
+            continue  # a prototype written through a function typedef, not a variable
         if parent is not None:
             local = f"{parent['local']}.{name}"
         elif owner_name:

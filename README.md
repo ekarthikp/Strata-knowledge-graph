@@ -172,6 +172,28 @@ What this does and does not show. The saving is large for the model that trusts 
 
 Read it fairly: on plain "who calls this" the two graphs are about equally good here, and neither ever named a wrong caller. Strata's margin is in following calls a second hop, in linking SQL to tables, and in saying when it is unsure. Graphify does things Strata does not: an interactive graph view, a model-written report, images / audio / video, community summaries, integrations for a dozen assistants, and a very large user base. One repository, one language, no agents in this comparison, and Graphify's optional SQL and LLM passes were not enabled.
 
+### Strata, Graphify and code-review-graph, with and without agents
+
+The same private repository, twelve new questions none of the earlier runs used (eight direct-caller, two callers-of-callers, two table questions; three of them about one sub-package), reference answers from Python's parser. Graphify 0.9.124 and [code-review-graph](https://github.com/tirth8205/code-review-graph) 2.4.0, each built with its default command. Every agent arm got the same rules plus that tool's own recommended agent instructions (the section each tool installs into `CLAUDE.md`), and could also use grep.
+
+Without an agent, one query per question:
+
+| | fully correct | callers (8) | callers of callers (2) | tables (2) |
+|---|---|---|---|---|
+| Strata | 12 / 12 | 8 | 2 | 2 |
+| code-review-graph | 10 / 12 | 8 | 2 | 0 - no table nodes |
+| Graphify | 8 / 12 | 6 | 2 | 0 - no table nodes |
+
+With agents (fully correct · tool output read per question, in tokens · all tokens the agent used · minutes):
+
+| Agent | no tool | Strata | Graphify | code-review-graph |
+|---|---|---|---|---|
+| Haiku | 11/12 · 2,970 · 167k · 4.1 | 12/12 · 450 · 85k · 1.8 | 11/12 · 2,380 · 174k · 5.6 | 12/12 · 2,580 · 142k · 3.2 |
+| Sonnet | 11/12 · 1,100 · 96k · 3.5 | 12/12 · 510 · 78k · 2.2 | 12/12 · 2,140 · 119k · 3.5 | 12/12 · 2,710 · 102k · 3.5 |
+| Opus | 12/12 · 1,970 · 116k · 5.1 | 12/12 · 380 · 77k · 2.8 | 12/12 · 1,730 · 114k · 5.3 | 12/12 · 2,920 · 136k · 5.2 |
+
+With an agent, accuracy is at the ceiling for every tool, so the difference is cost: Strata used the fewest tokens and the least time with every model, and Haiku with Strata matched Opus without it at well under half the tokens. The Graphify agents ran Graphify for only 0 - 8% of their commands (they preferred grep), so that column mostly measures grep. code-review-graph's output is JSON, which made its arms read more than the no-tool arms for Sonnet and Opus. Caveats: one run per arm, one Python repository, question shapes Strata was built for, and two questions about tables the other two tools do not model. Five agents broke the one-call-at-a-time rule; that changes nothing that was logged, so their answers were kept. One reference answer was wrong at first (the generator counted `re.match()` as calls to a function named `match`) and was corrected by hand; every arm was scored against the corrected one.
+
 ### A map for people
 
 `strata map` writes one self-contained HTML page for someone new to the code: a reading order (the README, the entry point, the request handlers, the class most files lean on, the busiest tables, one request traced from the door to the data, the tests), the directories laid out by dependency with entry code at the top and foundations at the bottom, and a short list of things to do first (heavily used functions no test calls, large functions others depend on, directories that depend on each other both ways, definitions whose name appears nowhere else, tables written from several files). Every item carries the command that shows more. It is static analysis and says so on the page.
@@ -227,8 +249,8 @@ What changed: Cargo workspace crates and the `mod` tree are resolved as paths (`
 
 | `CALLS` precision / recall | calls | before | now |
 |---|---|---|---|
-| C: cfitsio + zlib (71 files) - developed against | 4,319 | 1.00 / 0.89 | 1.00 / 0.99 |
-| C: expat - not looked at while developing | 266 | 1.00 / 0.89 | 1.00 / 0.92 |
+| C: cfitsio + zlib (71 files) - developed against | 4,319 | 1.00 / 0.89 | 1.00 / 0.995 |
+| C: expat - looked at during the Graphify comparison (two bugs fixed) | 266 | 1.00 / 0.89 | 1.00 / 0.98 |
 | C: pcre2 - not looked at while developing | 173 | 1.00 / 0.39 | 1.00 / 0.40 |
 | C++: Anti-Grain Geometry (156 files, template-heavy) - developed against | 1,560 | 0.90 / 0.32 | 0.98 / 0.81 |
 | C++: ttconv (3 files) - not looked at while developing | 85 | 1.00 / 0.61 | 1.00 / 0.98 |
@@ -236,6 +258,20 @@ What changed: Cargo workspace crates and the `mod` tree are resolved as paths (`
 | Java: gson, tests and side modules (139 files) - not looked at while developing | 4,631 | 0.79 / 0.32 | 0.98 / 0.97 |
 
 How to read it. Precision counts only edges the compiler can confirm or refute: an edge in code under an `#if` it did not take, or in a template it never instantiated, has nothing to be compared with and is left out (44 edges on cfitsio, 620 on Anti-Grain Geometry, 3 on gson). A function written once per `#if` branch counts as one function, and Strata links a call to every branch. Constructors and overloaded operators are in neither list. The samples are libraries that were already on the test machine, so two of the held-out ones are small. **pcre2 is the honest failure**: it builds its function names by token pasting (`PRIV(valid_utf)(…)`), which only a preprocessor can undo; expect the same from any code base that names functions through macros. C++ recall is bounded by templates: a call on a value whose type is a template parameter has no answer until the template is instantiated.
+
+**Next to Graphify on the same C, C++ and Java code.** Graphify 0.9.124 (`graphify update`, its deterministic code pass) against the same compiler lists, with one scorer for both tools (`benchmarks/compare_calls.py`: the caller is found from the line of the call and the callee by name and nearest definition, which both tools record; the numbers differ a little from the table above, which matches by span):
+
+| `CALLS` precision / recall | Strata | Graphify |
+|---|---|---|
+| C: cfitsio + zlib | 1.00 / 0.99 | 1.00 / 0.89 |
+| C: expat | 1.00 / 0.73 | 1.00 / 0.70 |
+| C++: Anti-Grain Geometry | 0.93 / 0.81 | 0.67 / 0.40 |
+| C++: ttconv | 1.00 / 0.98 | 0.88 / 0.59 |
+| Java: gson main sources | 0.99 / 0.95 | 0.97 / 0.76 |
+| Java: whole gson repository | 0.98 / 0.95 | 0.91 / 0.83 |
+| AUTOSAR sample (ARXML + C) | model and code linked | `.arxml` not read; `FUNC(void, X) f(void)` parsed as functions named `void()` and `FUNC()` |
+
+On expat both are low because expat defines a family of functions by including one file several times with different name prefixes, which neither tool expands. Graphify was briefly ahead on expat; the difference was two Strata bugs (prototypes written through a function typedef were stored as variables, and `static` functions in an included header were invisible), fixed since, which is why expat is no longer a held-out sample. Graphify's documentation says itself that `.h` files default to one language unless declared in `.graphifyrc`; Strata decides per file from the content.
 
 What changed for these languages: `.h` files that contain C++ are parsed as C++ (before, every header was parsed as C and most classes in header-only code were lost); function definitions are found under any declarator and attached to their class when defined out of line; receivers are typed from declarations; overloads are told apart; a `static` function is invisible from other files; macro aliases and macro bodies are followed; Java no longer binds a bare name by directory or by uniqueness.
 

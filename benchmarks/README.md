@@ -5,6 +5,7 @@
 | `swebench_lite_localization.py` | File and function localisation on SWE-bench Lite from the issue text alone (LocAgent's Acc@k) | the dataset as JSON, one clone per repository |
 | `rust_compiler_oracle.py` | Rust `CALLS` edges against what rustc resolved (MIR dump) | `cargo`; `build` compiles the workspace and its dependencies |
 | `clang_oracle.py` | C and C++ `CALLS` edges against the calls clang resolved (JSON syntax-tree dump; nothing is linked or run) | `clang` / `clang++` on the path, include directories and defines of the project |
+| `compare_calls.py` | Strata's and Graphify's call edges against the same compiler list, with one scorer | a Strata graph and a Graphify `graph.json` of the same code |
 | `JavacCalls.java` + `callscore.py` | Java `CALLS` edges against the methods javac resolved (parse and attribute only) | a JDK; missing dependencies only cost the calls into them |
 
     python benchmarks/clang_oracle.py build --root DIR --out calls.json [--lang c++] [-I include] [-D X] [--headers]
