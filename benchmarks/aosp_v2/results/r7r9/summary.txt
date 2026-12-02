@@ -1,0 +1,4 @@
+H07 rerun on Strata 1baa61c (test files first in impact output)
+opus  r7-r9: 0.967 0.611 0.967 (r8 chose to keep only tests within 3 calls)
+sonnet r7-r9: 0.611 0.597 0.582 (used strata callers only; never ran impact or tests)
+The reorder is right for capped output but changed no score: agents did not route through impact.

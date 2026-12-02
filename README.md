@@ -224,35 +224,37 @@ reads when it is used (Haiku, Opus); Sonnet used it twice and saved little. It w
 than a targeted grep. Before this round, parameter values were clipped and references written without a leading slash
 were dropped, which is why grep had been doing better.
 
-### Benchmark v2: AOSP frameworks/base, preregistered, 3 repeats
+### Benchmark v2: AOSP frameworks/base, preregistered, 6 repeats
 
 Ten harder questions (callers 3 hops out, callers through overrides, dead code with look-alike names, which override a
 call runs, implementers including lambdas, Java to JNI, change impact with tests, bug localisation from a real fix,
 service-registry wiring, a request path with its forks) on 890k lines of AOSP `frameworks/base`. Reference answers from
 javac and hand-built tables, committed with the prompts and scorer before any run; Sonnet and Opus, each question with
-grep only and with Strata, 3 repeats, 120 runs ([benchmarks/aosp_v2](benchmarks/aosp_v2)).
+grep only and with Strata ([benchmarks/aosp_v2](benchmarks/aosp_v2)). Repeats 1-3 ran both arms (120 runs); repeats
+4-6 reran the Strata arm on the current version (60 runs), with the grep runs as the control, since they do not depend
+on Strata.
 
-| Average of 30 runs per cell | Sonnet, grep | Sonnet, Strata | Opus, grep | Opus, Strata |
-|---|---|---|---|---|
-| score | 0.89 | 0.93 | 0.93 | 0.93 |
-| wall-clock per question | 56 s | 37 s | 103 s | 81 s |
-| tool output read | 26k chars | 22k chars | 39k chars | 30k chars |
-| commands / files opened | 11.1 / 6.7 | 6.2 / 3.5 | 14.1 / 8.3 | 10.5 / 4.3 |
-| agent tokens | 67.7k | 65.5k | 75.1k | 70.4k |
+| Average per cell (rule-breaking runs left out) | Sonnet, grep | Sonnet, Strata r1-3 | Sonnet, Strata r4-6 | Opus, grep | Opus, Strata r1-3 | Opus, Strata r4-6 |
+|---|---|---|---|---|---|---|
+| score | 0.92 | 0.93 | 0.93 | 0.93 | 0.93 | **0.97** |
+| wall-clock per question | 58 s | 37 s | 38 s | 103 s | 81 s | **60 s** |
+| tool output read | 26k chars | 22k chars | 20k chars | 39k chars | 30k chars | **23k chars** |
+| commands / files opened | 11.1 / 6.7 | 6.2 / 3.5 | 5.6 / 3.2 | 14.1 / 8.3 | 10.5 / 4.3 | 7.4 / 2.9 |
+| agent tokens above a trivial run | 12.0k | 9.6k | 8.1k | 17.6k | 13.1k | 9.4k |
 
 By the rule fixed before the runs (score within 0.03 and time or tokens lower in every repeat) Strata wins for both
-models: equal accuracy, and time, tool output and tokens lower in each of the three repeats. Token savings are small
-(3 - 6%) because most of a run is the agent's own context. Per question it won 12 of 20 model-question cells (callers,
-override-aware callers, dead code, JNI, the service registry, where Opus took 126 s instead of 244 s), tied 6 and lost
-2 (bug localisation and the request path for Opus, which read more with it). Sonnet's score gap is mostly one grep run
-that broke the rules and saved nothing; without rule-breaking runs it is 0.92 / 0.93.
+models in all six repeats. Tokens are shown above the cost of a near-empty run, because that fixed cost (the agent's
+own context, about 54k at first and 69k by repeat 5) moved between sessions and is the same in both arms; in raw totals
+the saving is 3 - 6%. Per question, in repeats 1-3 Strata won 12 of 20 model-question cells, tied 6 and lost 2 (bug
+localisation and the request path for Opus, which read more with it).
 
-The one question every run failed was change impact: about 0.6 in both arms, because the tests that matter reach the
-method through a test helper's constructor, four or more calls away, and no agent followed them. `strata impact` now
-looks for tests past its depth and `strata tests` lists them: on that question it returns 54 of the 56 test files
-javac finds and nothing else. Other fixes the runs exposed are in the Java row above. Caveats: Claude models only; the
-javac reference ran without android.jar and resolved 86% of calls, so four answer sets are approximate and four were
-corrected after the first repeat (logged, both arms rescored); same-arm runs overlapped in time.
+Change impact was the one question every run failed in repeats 1-3 (about 0.6), because the tests that matter reach the
+method through a test helper's constructor, four or more calls away. `strata impact` now follows tests past its depth
+and `strata tests` lists them: 54 of the 56 test files javac finds, nothing else. With it Opus scored 0.97 in 5 of 6
+later runs. Sonnet stayed near 0.6: it answers with `strata callers` and never asks for tests, and one Opus run chose to
+keep only tests within 3 calls. Caveats: Claude models only; the javac reference ran without android.jar and resolved
+86% of calls, so four answer sets are approximate and four were corrected after the first repeat (logged, both arms
+rescored); same-arm runs overlapped in time.
 
 ### A map for people
 

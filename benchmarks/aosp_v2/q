@@ -81,7 +81,12 @@ def main():
             if head not in ALLOWED:
                 record("", kind="refused")
                 sys.exit(f"refused: '{head}' is not available in this arm (allowed: {'strata, ' if arm == 'B' else ''}{', '.join(sorted(ALLOWED))})")
-        db = qc.get("db", CFG["db"]) if rep == "1" else qc.get("db_v2", CFG["db_v2"])  # repeats 2-3 use the fixed Strata
+        if rep == "1":
+            db = qc.get("db", CFG["db"])
+        elif rep in ("2", "3"):  # repeats 2-3: Strata with the first round of fixes
+            db = qc.get("db_v2", CFG["db_v2"])
+        else:  # repeats 4-6: Strata f259ec1 (tests command, fixture-aware impact, compact store)
+            db = qc.get("db_v3", CFG["db_v3"])
         pre = f'strata() {{ command strata --db {db} "$@" 2>&1; }}; ' if arm == "B" else ""
         try:
             r = subprocess.run(["bash", "-c", pre + cmd], cwd=snap, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)

@@ -1,0 +1,16 @@
+{
+ "arm": "B",
+ "question": "H07 only",
+ "strata": "1baa61c",
+ "why": "impact output listed test files after 786 test methods; 20k cap cut them (sonnet r4-r6)",
+ "db": "db_v3 (unchanged index)",
+ "gold": "gold_v2.json",
+ "order": [
+  "opus-B-H07-r9",
+  "opus-B-H07-r7",
+  "sonnet-B-H07-r7",
+  "sonnet-B-H07-r9",
+  "opus-B-H07-r8",
+  "sonnet-B-H07-r8"
+ ]
+}
