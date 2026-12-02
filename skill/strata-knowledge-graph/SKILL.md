@@ -95,7 +95,7 @@ Every edge carries a confidence and an origin. Treat them as evidence, not decor
 | 0.45 – 0.5 | unique-name match | a lead (about half are right); open the source to confirm |
 
 - Add `--min-conf 0.7` when the answer must be dependable (impact analysis, refactors). `impact` defaults to 0.5.
-- Python edges are resolved semantically (0.97 precision and recall for calls against a compiler index on Flask). Other languages are resolved through imports and naming (calls: 0.91 precision / 0.85 recall on a TypeScript repository, 0.99 / 0.83 on a Rust workspace against rustc); calls on untyped receivers are left out on purpose. With a SCIP index all of them are exact.
+- Python edges are resolved semantically (0.97 precision and recall for calls against a compiler index on Flask). Other languages are resolved through imports, declared types and naming (calls: 0.91 precision / 0.85 recall on a TypeScript repository, 0.99 / 0.83 on a Rust workspace against rustc, 0.98 - 1.00 precision with 0.81 - 0.99 recall on C, C++ and Java samples against clang and javac); calls on untyped receivers are left out on purpose. With a SCIP index all of them are exact.
 - **Missing edges are not proof of absence.** Dynamic code (metaclasses, reflection, untyped receivers, framework magic) leaves references unbound. If the graph shows no callers for something that looks used, confirm with a text search before telling the user it is dead code.
 - When you state a fact that rests on an edge below 0.7, say so.
 
@@ -105,13 +105,14 @@ Every node has a `path:line` location. Open that exact span when you need to ver
 
 `strata query` takes a read-only Cypher subset. Run `strata schema` for the full vocabulary and more examples.
 
-**Node labels:** `module class interface enum type function method variable constant field` · `document section chunk` · `datasource table column` · `commit author issue` · `dir repo file package external`
+**Node labels:** `module class interface enum type function method variable constant field` · `document section chunk` · `datasource table column` · `commit author issue` · `dir repo file package external` · AUTOSAR: `component port element` (the exact element type is in the `ar` property, the path in `ar_path`)
 
 **Label groups:** `:symbol` `:callable` `:typelike` `:code` `:doc` `:data` `:history` `:test`
 
 **Edge types and direction:**
 
-- code: `CALLS` `INSTANTIATES` `INHERITS` (class → base) `IMPLEMENTS` `OVERRIDES` (method → base method) `IMPORTS` `USES_TYPE` `DECORATED_BY` `RAISES` `READS` `WRITES` `REFERENCES`
+- code: `CALLS` `INSTANTIATES` `INHERITS` (class → base) `IMPLEMENTS` `OVERRIDES` (method → base method) `IMPORTS` `USES_TYPE` `DECORATED_BY` `RAISES` `READS` `WRITES` `REFERENCES` `DECLARES` (C / C++ header → function defined elsewhere)
+- AUTOSAR: `PROVIDES` `REQUIRES` (port → interface) `CONNECTS` (provider port → requester port)
 - tests: `TESTS` (test → code)
 - docs: `MENTIONS` `DOCUMENTS` (chunk or section → symbol, table, column) `LINKS_TO`
 - data: `FOREIGN_KEY` (column → referenced column) `DERIVES_FROM` (table or column → upstream) `JOINABLE` `SAME_AS` `USES_COLUMN` (code → column)
@@ -171,7 +172,7 @@ strata mcp-config                      # prints the JSON entry with the absolute
 claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 ```
 
-The server exposes the same operations as tools: `kg_overview`, `kg_architecture`, `kg_schema`, `kg_search`, `kg_locate`, `kg_node`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
+The server exposes the same operations as tools: `kg_overview`, `kg_architecture`, `kg_schema`, `kg_search`, `kg_locate`, `kg_node`, `kg_callers`, `kg_refs`, `kg_where`, `kg_table_users`, `kg_connections`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
 
 ## 7. Other operations
 
