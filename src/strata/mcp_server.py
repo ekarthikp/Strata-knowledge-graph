@@ -33,6 +33,7 @@ that name has already been run over the indexed files and every matching line is
   who calls X / callers of callers  -> kg_callers        where is name N used, and inside which function -> kg_refs
   which function is at file:line    -> kg_where          which functions touch table T                  -> kg_table_users
   how is file A connected to others, or to file B (calls, includes, declarations, tables, ports) -> kg_connections
+  AUTOSAR: one element with every property -> kg_node with its path; every value of a parameter -> kg_values
 
 Typical flow otherwise: kg_overview (and kg_architecture) once to orient -> kg_locate for an issue or kg_search for a
 name -> kg_context for a task-sized bundle of the relevant source -> kg_traverse / kg_paths / kg_impact for structure ->
@@ -82,11 +83,28 @@ TOOLS: list[dict[str, Any]] = [
          "path_prefix": _s("Only nodes under this path"), "source": _s("Only this source / repo name")}}},
     {"name": "kg_node",
      "description": "Everything about one node: location, signature, docstring, source code (or text / schema), "
-                    "containers and its relationships grouped by type.",
+                    "containers and its relationships grouped by type. For an AUTOSAR element (ref = its path, e.g. "
+                    "/Com/Com/ComConfig_0/SIGNAL_A, or file.arxml:/path) a text view of every property and parameter "
+                    "value, what refers to it, what it contains and the C code it is linked to.",
      "inputSchema": {"type": "object", "required": ["ref"], "properties": {
          "ref": _s("uid, qualified name, Class.method, bare name or file path"),
          "code": {"type": "boolean", "description": "Include source / text body (default true)"},
-         "relations": _i("Relations listed per group; 0 to omit", 8)}}},
+         "relations": _i("Relations listed per group; 0 to omit", 8),
+         "json": {"type": "boolean", "description": "The JSON record even for an AUTOSAR element"}}}},
+    {"name": "kg_tests",
+     "description": "The test files to run after changing one or more functions, classes or files, nearest first, "
+                    "including tests that reach the code through helpers, fixtures and test base classes.",
+     "inputSchema": {"type": "object", "properties": {
+         "ref": _s("One symbol or file"), "refs": {"type": "array", "items": {"type": "string"},
+                                                    "description": "Several symbols or files"},
+         "min_conf": _n("Minimum edge confidence", 0.5)}}},
+    {"name": "kg_values",
+     "description": "AUTOSAR: every value a configuration parameter or element property takes across all indexed "
+                    "ARXML, grouped by value, each with the element that has it (path) and file:line. Examples: "
+                    "ComBitSize, ComTransferProperty, CanIfTxPduCanId, PERIOD, CATEGORY. Filter with value and under.",
+     "inputSchema": {"type": "object", "required": ["name"], "properties": {
+         "name": _s("Parameter or property name"), "value": _s("Only elements where it has this value"),
+         "under": _s("Only under an AUTOSAR path (/Com/Com/ComConfig_0), a file or folder of the repository, or file.arxml:/path"), "limit": _i("Max rows", 400)}}},
     {"name": "kg_callers",
      "description": "Who calls a function or method (or constructs a class): one line per caller as "
                     "`path:lines  Enclosing.function`, with every line it calls from. depth=2 adds the callers of those "
@@ -139,18 +157,24 @@ TOOLS: list[dict[str, Any]] = [
          "ref": _s("Start node"), "types": _arr(_TYPES), "direction": _DIR, "depth": _i("Max hops, 1-12", 3),
          "kinds": _arr(_KINDS), "min_conf": _n("Minimum edge confidence", 0.0), "limit": _i("Max results", 60)}}},
     {"name": "kg_paths",
-     "description": "How are two things connected? Returns the k shortest paths between two nodes across code, "
-                    "docs, data and tests (hub nodes such as directories and commits are not used as shortcuts).",
+     "description": "How are two things connected? By default the k shortest call chains from one function to "
+                    "another (calls, plus dispatch from a base method to the method that overrides it), trying the "
+                    "reverse order when there is none. Pass types, or all_edges=true, to search other relationships "
+                    "(imports, containment, docs, data, tests) instead.",
      "inputSchema": {"type": "object", "required": ["from", "to"], "properties": {
          "from": _s("Start node reference"), "to": _s("End node reference"), "types": _arr(_TYPES),
+         "all_edges": {"type": "boolean", "description": "Search every relationship, not only calls"},
          "max_depth": _i("Max hops", 6), "k": _i("Number of paths", 3), "direction": _DIR}}},
     {"name": "kg_impact",
      "description": "Blast radius of changing a node: direct and transitive dependents with the dependency chain, "
                     "tests to run, docs that mention it, affected files, downstream tables, and files that "
-                    "historically change together with it. Use before editing or refactoring.",
+                    "historically change together with it. Returns a short summary (counts, nearest items per "
+                    "section); pass full=true for every item. Use before editing or refactoring.",
      "inputSchema": {"type": "object", "required": ["ref"], "properties": {
          "ref": _s("Symbol, file, table or column"), "depth": _i("Max dependency hops", 3),
-         "min_conf": _n("Minimum path confidence", 0.5), "limit": _i("Max items per section", 40)}}},
+         "min_conf": _n("Minimum path confidence", 0.5), "top": _i("Items per section in the summary", 10),
+         "full": {"type": "boolean", "description": "Every item of every section as JSON instead of the summary"},
+         "limit": _i("Max items per section with full=true", 40)}}},
     {"name": "kg_context",
      "description": "Best single call for 'I need to work on X': returns relevance-ranked source code, signatures, "
                     "doc passages and the edges between them, packed into a token budget (Markdown).",
@@ -199,7 +223,11 @@ class Server:
             "kg_schema": lambda p: a.schema(),
             "kg_search": lambda p: a.search(p["query"], p.get("kinds"), int(p.get("limit", 10)), p.get("source"),
                                             p.get("path_prefix")),
-            "kg_node": lambda p: a.node(p["ref"], code=p.get("code", True), relations=int(p.get("relations", 8))),
+            "kg_node": lambda p: (structure.render_ar(a, a.resolve(p["ref"]))
+                                  if a.resolve(p["ref"]).lang == "arxml" and not p.get("json") else
+                                  a.node(p["ref"], code=p.get("code", True), relations=int(p.get("relations", 8)))),
+            "kg_values": lambda p: structure.render_ar_values(structure.ar_values(
+                a, p["name"], p.get("value"), p.get("under"), int(p.get("limit", 400)))),
             "kg_callers": lambda p: structure.render_callers(a.callers(
                 p["ref"], int(p.get("depth", 1)), float(p.get("min_conf", 0.0)), tests=bool(p.get("include_tests", True)))),
             "kg_refs": lambda p: structure.render_refs(a.refs(p["name"], int(p.get("limit", 300)))),
@@ -214,9 +242,15 @@ class Server:
                                                 int(p.get("depth", 3)), float(p.get("min_conf", 0.0)), p.get("kinds"),
                                                 int(p.get("limit", 60))),
             "kg_paths": lambda p: a.paths(p["from"], p["to"], p.get("types"), int(p.get("max_depth", 6)),
-                                          int(p.get("k", 3)), p.get("direction", "both")),
-            "kg_impact": lambda p: a.impact(p["ref"], int(p.get("depth", 3)), float(p.get("min_conf", 0.5)),
-                                            int(p.get("limit", 40))),
+                                          int(p.get("k", 3)), p.get("direction", "both"),
+                                          all_edges=bool(p.get("all_edges"))),
+            "kg_impact": lambda p: (a.impact(p["ref"], int(p.get("depth", 3)), float(p.get("min_conf", 0.5)),
+                                             int(p.get("limit", 40))) if p.get("full") else
+                                    structure.render_impact(a.impact(p["ref"], int(p.get("depth", 3)),
+                                                                     float(p.get("min_conf", 0.5)), 100_000),
+                                                            top=int(p.get("top", 10)))),
+            "kg_tests": lambda p: structure.render_tests(structure.tests_for(a, p["refs"] if isinstance(p.get("refs"), list)
+                                                                             else [p["ref"]], float(p.get("min_conf", 0.5)))),
             "kg_context": lambda p: a.context(p["task"], int(p.get("budget_tokens", 6000)), p.get("seeds"),
                                               p.get("kinds"), bool(p.get("include_tests", False)))["text"],
             "kg_query": lambda p: a.query(p["cypher"], int(p.get("limit", 50)), float(p.get("min_conf", 0.0))),

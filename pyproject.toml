@@ -12,12 +12,12 @@ license = { text = "MIT" }
 dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
-code = ["tree-sitter>=0.23", "tree-sitter-language-pack>=0.7"]
+code = ["tree-sitter>=0.23", "tree-sitter-language-pack>=1.23.1"]
 docs = ["pypdf>=4", "python-docx>=1.1"]
 data = ["sqlglot>=25", "openpyxl>=3.1", "pyarrow>=14"]
 lake = ["fsspec>=2024.2", "pyarrow>=14"]
 db = ["sqlalchemy>=2.0"]
-all = ["tree-sitter>=0.23", "tree-sitter-language-pack>=0.7", "pypdf>=4", "python-docx>=1.1", "sqlglot>=25",
+all = ["tree-sitter>=0.23", "tree-sitter-language-pack>=1.23.1", "pypdf>=4", "python-docx>=1.1", "sqlglot>=25",
        "openpyxl>=3.1", "pyarrow>=14", "fsspec>=2024.2", "sqlalchemy>=2.0"]
 dev = ["pytest>=8"]
 

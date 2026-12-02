@@ -1,0 +1,801 @@
+{
+ "H01": {
+  "target": "android.os.ServiceManager.checkService (core/java/android/os/ServiceManager.java:274)",
+  "rows": [
+   {
+    "symbol": "LockTaskController.getDevicePolicyManager",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 1
+   },
+   {
+    "symbol": "LockTaskController.getStatusBarService",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 1
+   },
+   {
+    "symbol": "RecoverySystem.rebootPromptAndWipeUserData",
+    "file": "core/java/android/os/RecoverySystem.java",
+    "depth": 1
+   },
+   {
+    "symbol": "ServiceRegisterer.tryGet",
+    "file": "core/java/android/os/StatsServiceManager.java",
+    "depth": 1
+   },
+   {
+    "symbol": "ServiceRegisterer.tryGet",
+    "file": "core/java/android/os/TelephonyServiceManager.java",
+    "depth": 1
+   },
+   {
+    "symbol": "ServiceRegisterer.tryGet",
+    "file": "core/java/android/os/BluetoothServiceManager.java",
+    "depth": 1
+   },
+   {
+    "symbol": "LockTaskController.performStartLockTask",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 2
+   },
+   {
+    "symbol": "LockTaskController.performStopLockTask",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 2
+   },
+   {
+    "symbol": "LockTaskController.setStatusBarState",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 2
+   },
+   {
+    "symbol": "LockTaskController.showLockTaskToast",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 2
+   },
+   {
+    "symbol": "UserDataPreparer.prepareUserDataLI",
+    "file": "services/core/java/com/android/server/pm/UserDataPreparer.java",
+    "depth": 2
+   },
+   {
+    "symbol": "ActivityClientController.showLockTaskEscapeMessage",
+    "file": "services/core/java/com/android/server/wm/ActivityClientController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.activityBlockedFromFinish",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.canMoveTaskToBack",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.isLockTaskModeViolation",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.isNewTaskLockTaskModeViolation",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.removeLockedTask",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.setLockTaskMode",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.stopLockTaskMode",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "LockTaskController.updateLockTaskFeatures",
+    "file": "services/core/java/com/android/server/wm/LockTaskController.java",
+    "depth": 3
+   },
+   {
+    "symbol": "UserDataPreparer.prepareUserData",
+    "file": "services/core/java/com/android/server/pm/UserDataPreparer.java",
+    "depth": 3
+   }
+  ]
+ },
+ "H02": {
+  "target": "com.android.server.wm.InsetsTarget.isRequestedVisible",
+  "overrides": [
+   "EmbeddedWindow.isRequestedVisible",
+   "InsetsControlTarget.isRequestedVisible",
+   "RemoteInsetsControlTarget.isRequestedVisible",
+   "WindowState.isRequestedVisible"
+  ],
+  "rows": [
+   {
+    "caller": "BarWindow.updateVisibility",
+    "file": "services/core/java/com/android/server/wm/InsetsPolicy.java",
+    "via": [
+     "override:InsetsControlTarget"
+    ]
+   },
+   {
+    "caller": "DisplayContent.<init>",
+    "file": "services/core/java/com/android/server/wm/DisplayContent.java",
+    "via": [
+     "override:WindowState"
+    ]
+   },
+   {
+    "caller": "DisplayContent.needsGestureExclusionRestrictions",
+    "file": "services/core/java/com/android/server/wm/DisplayContent.java",
+    "via": [
+     "override:WindowState"
+    ]
+   },
+   {
+    "caller": "DisplayContent.notifyInsetsChanged",
+    "file": "services/core/java/com/android/server/wm/DisplayContent.java",
+    "via": [
+     "override:InsetsControlTarget"
+    ]
+   },
+   {
+    "caller": "DisplayPolicy.topAppHidesSystemBar",
+    "file": "services/core/java/com/android/server/wm/DisplayPolicy.java",
+    "via": [
+     "override:WindowState"
+    ]
+   },
+   {
+    "caller": "DisplayPolicy.updateSystemBarAttributes",
+    "file": "services/core/java/com/android/server/wm/DisplayPolicy.java",
+    "via": [
+     "override:WindowState"
+    ]
+   },
+   {
+    "caller": "DisplayPolicy.updateSystemBarsLw",
+    "file": "services/core/java/com/android/server/wm/DisplayPolicy.java",
+    "via": [
+     "override:WindowState"
+    ]
+   },
+   {
+    "caller": "ImeInsetsSourceProvider.invokeOnImeRequestedChangedListener",
+    "file": "services/core/java/com/android/server/wm/ImeInsetsSourceProvider.java",
+    "via": [
+     "base"
+    ]
+   },
+   {
+    "caller": "ImeInsetsSourceProvider.onInputTargetChanged",
+    "file": "services/core/java/com/android/server/wm/ImeInsetsSourceProvider.java",
+    "via": [
+     "base"
+    ]
+   },
+   {
+    "caller": "ImeInsetsSourceProvider.reportImeInputTargetStateToControlTarget",
+    "file": "services/core/java/com/android/server/wm/ImeInsetsSourceProvider.java",
+    "via": [
+     "base"
+    ]
+   },
+   {
+    "caller": "ImeInsetsSourceProvider.updateClientVisibility",
+    "file": "services/core/java/com/android/server/wm/ImeInsetsSourceProvider.java",
+    "via": [
+     "base"
+    ]
+   },
+   {
+    "caller": "InsetsPolicy.adjustVisibilityForFakeControllingSource",
+    "file": "services/core/java/com/android/server/wm/InsetsPolicy.java",
+    "via": [
+     "override:InsetsControlTarget"
+    ]
+   },
+   {
+    "caller": "InsetsPolicy.adjustVisibilityForIme",
+    "file": "services/core/java/com/android/server/wm/InsetsPolicy.java",
+    "via": [
+     "override:WindowState"
+    ]
+   },
+   {
+    "caller": "InsetsSourceProvider.updateClientVisibility",
+    "file": "services/core/java/com/android/server/wm/InsetsSourceProvider.java",
+    "via": [
+     "base"
+    ]
+   },
+   {
+    "caller": "InsetsSourceProvider.updateControlForTarget",
+    "file": "services/core/java/com/android/server/wm/InsetsSourceProvider.java",
+    "via": [
+     "override:InsetsControlTarget"
+    ]
+   },
+   {
+    "caller": "WindowState.getInsetsStateWithVisibilityOverride",
+    "file": "services/core/java/com/android/server/wm/WindowState.java",
+    "via": [
+     "override:WindowState"
+    ]
+   },
+   {
+    "caller": "WindowState.isImplicitlyExcludingAllSystemGestures",
+    "file": "services/core/java/com/android/server/wm/WindowState.java",
+    "via": [
+     "override:WindowState"
+    ]
+   }
+  ]
+ },
+ "H03": {
+  "methods": [
+   {
+    "method": "UpdateLock.setReferenceCounted",
+    "file": "core/java/android/os/UpdateLock.java",
+    "answer": "no",
+    "callers": [],
+    "calls_anywhere_compiled": 0,
+    "nearmiss_hint": "PowerManager.WakeLock.setReferenceCounted"
+   },
+   {
+    "method": "SingleNotificationStats.onCancel",
+    "file": "services/core/java/com/android/server/notification/NotificationUsageStats.java",
+    "answer": "no",
+    "callers": [],
+    "calls_anywhere_compiled": 0,
+    "nearmiss_hint": "other onCancel methods"
+   },
+   {
+    "method": "ThreadLocalWorkSource.restore",
+    "file": "core/java/android/os/ThreadLocalWorkSource.java",
+    "answer": "yes",
+    "callers": [
+     "Binder.execTransact",
+     "Looper.loopOnce"
+    ],
+    "calls_anywhere_compiled": 2,
+    "nearmiss_hint": ""
+   },
+   {
+    "method": "BroadcastConstants.startObserving",
+    "file": "services/core/java/com/android/server/am/BroadcastConstants.java",
+    "answer": "yes",
+    "callers": [
+     "BroadcastQueueModernImpl.start"
+    ],
+    "calls_anywhere_compiled": 2,
+    "nearmiss_hint": ""
+   }
+  ]
+ },
+ "H04": {
+  "site": "services/core/java/com/android/server/wm/WindowContainer.java:1137",
+  "name": "onDisplayChanged",
+  "definitions_with_name": [
+   "ActivityRecord.onDisplayChanged",
+   "DisplayContent.onDisplayChanged",
+   "RootWindowContainer.onDisplayChanged",
+   "Task.onDisplayChanged",
+   "TestWindowContainerListener.onDisplayChanged",
+   "WindowContainer.onDisplayChanged",
+   "WindowContainerListener.onDisplayChanged",
+   "WindowContextListenerImpl.onDisplayChanged",
+   "WindowState.onDisplayChanged",
+   "WindowToken.onDisplayChanged"
+  ],
+  "rows": [
+   {
+    "class": "WindowContainer",
+    "file": "services/core/java/com/android/server/wm/WindowContainer.java"
+   },
+   {
+    "class": "ActivityRecord",
+    "file": "services/core/java/com/android/server/wm/ActivityRecord.java"
+   },
+   {
+    "class": "DisplayContent",
+    "file": "services/core/java/com/android/server/wm/DisplayContent.java"
+   },
+   {
+    "class": "Task",
+    "file": "services/core/java/com/android/server/wm/Task.java"
+   },
+   {
+    "class": "WindowState",
+    "file": "services/core/java/com/android/server/wm/WindowState.java"
+   },
+   {
+    "class": "WindowToken",
+    "file": "services/core/java/com/android/server/wm/WindowToken.java"
+   }
+  ],
+  "reason": "child is declared as E extends WindowContainer, so the call is virtual on WindowContainer: it runs WindowContainer.onDisplayChanged or any override in a subclass, chosen by the child's runtime class."
+ },
+ "H05": {
+  "interface": "android.os.IBinder.DeathRecipient",
+  "rows": [
+   {
+    "kind": "anon",
+    "symbol": "android.os.BinderDeathRecipientTest$2",
+    "file": "core/tests/coretests/src/android/os/BinderDeathRecipientTest.java",
+    "line": 123
+   },
+   {
+    "kind": "anon",
+    "symbol": "android.os.BinderProxyCountingTest$3",
+    "file": "core/tests/coretests/src/android/os/BinderProxyCountingTest.java",
+    "line": 417
+   },
+   {
+    "kind": "anon",
+    "symbol": "com.android.server.pm.StagingManager$1",
+    "file": "services/core/java/com/android/server/pm/StagingManager.java",
+    "line": 188
+   },
+   {
+    "kind": "anon",
+    "symbol": "com.android.server.wm.DragDropController$1",
+    "file": "services/core/java/com/android/server/wm/DragDropController.java",
+    "line": 90
+   },
+   {
+    "kind": "class",
+    "symbol": "CancellationSignalBeamer.Receiver",
+    "file": "core/java/android/os/CancellationSignalBeamer.java",
+    "line": 269
+   },
+   {
+    "kind": "class",
+    "symbol": "RemoteCallbackList.Interface",
+    "file": "core/java/android/os/RemoteCallbackList.java",
+    "line": 141
+   },
+   {
+    "kind": "class",
+    "symbol": "TokenWatcher.Death",
+    "file": "core/java/android/os/TokenWatcher.java",
+    "line": 194
+   },
+   {
+    "kind": "class",
+    "symbol": "CountryDetectorService.Receiver",
+    "file": "services/core/java/com/android/server/CountryDetectorService.java",
+    "line": 58
+   },
+   {
+    "kind": "class",
+    "symbol": "StorageManagerService.ObbState",
+    "file": "services/core/java/com/android/server/StorageManagerService.java",
+    "line": 619
+   },
+   {
+    "kind": "class",
+    "symbol": "TelephonyRegistry.TelephonyRegistryDeathRecipient",
+    "file": "services/core/java/com/android/server/TelephonyRegistry.java",
+    "line": 652
+   },
+   {
+    "kind": "class",
+    "symbol": "UiModeManagerService.ProjectionHolder",
+    "file": "services/core/java/com/android/server/UiModeManagerService.java",
+    "line": 1384
+   },
+   {
+    "kind": "class",
+    "symbol": "ActivityManagerService.ImportanceToken",
+    "file": "services/core/java/com/android/server/am/ActivityManagerService.java",
+    "line": 1009
+   },
+   {
+    "kind": "class",
+    "symbol": "ActivityManagerService.AppDeathRecipient",
+    "file": "services/core/java/com/android/server/am/ActivityManagerService.java",
+    "line": 1502
+   },
+   {
+    "kind": "class",
+    "symbol": "AppStartInfoTracker.ApplicationStartInfoCompleteCallback",
+    "file": "services/core/java/com/android/server/am/AppStartInfoTracker.java",
+    "line": 735
+   },
+   {
+    "kind": "class",
+    "symbol": "ContentProviderRecord.ExternalProcessHandle",
+    "file": "services/core/java/com/android/server/am/ContentProviderRecord.java",
+    "line": 316
+   },
+   {
+    "kind": "class",
+    "symbol": "ReceiverList",
+    "file": "services/core/java/com/android/server/am/ReceiverList.java",
+    "line": 35
+   },
+   {
+    "kind": "class",
+    "symbol": "ManagedServices.ManagedServiceInfo",
+    "file": "services/core/java/com/android/server/notification/ManagedServices.java",
+    "line": 1870
+   },
+   {
+    "kind": "class",
+    "symbol": "DataLoaderManagerService.DataLoaderServiceConnection",
+    "file": "services/core/java/com/android/server/pm/DataLoaderManagerService.java",
+    "line": 174
+   },
+   {
+    "kind": "class",
+    "symbol": "InstantAppResolverConnection",
+    "file": "services/core/java/com/android/server/pm/InstantAppResolverConnection.java",
+    "line": 55
+   },
+   {
+    "kind": "class",
+    "symbol": "AssistDataReceiverProxy",
+    "file": "services/core/java/com/android/server/wm/AssistDataReceiverProxy.java",
+    "line": 34
+   },
+   {
+    "kind": "class",
+    "symbol": "DisplayAreaOrganizerController.DeathRecipient",
+    "file": "services/core/java/com/android/server/wm/DisplayAreaOrganizerController.java",
+    "line": 56
+   },
+   {
+    "kind": "class",
+    "symbol": "InputConsumerImpl",
+    "file": "services/core/java/com/android/server/wm/InputConsumerImpl.java",
+    "line": 36
+   },
+   {
+    "kind": "class",
+    "symbol": "PinnedTaskController.PinnedTaskListenerDeathHandler",
+    "file": "services/core/java/com/android/server/wm/PinnedTaskController.java",
+    "line": 95
+   },
+   {
+    "kind": "class",
+    "symbol": "RemoteAnimationController",
+    "file": "services/core/java/com/android/server/wm/RemoteAnimationController.java",
+    "line": 61
+   },
+   {
+    "kind": "class",
+    "symbol": "RotationWatcherController.RotationWatcher",
+    "file": "services/core/java/com/android/server/wm/RotationWatcherController.java",
+    "line": 196
+   },
+   {
+    "kind": "class",
+    "symbol": "ScreenRecordingCallbackController.Callback",
+    "file": "services/core/java/com/android/server/wm/ScreenRecordingCallbackController.java",
+    "line": 43
+   },
+   {
+    "kind": "class",
+    "symbol": "Session",
+    "file": "services/core/java/com/android/server/wm/Session.java",
+    "line": 101
+   },
+   {
+    "kind": "class",
+    "symbol": "TaskFragmentOrganizerController.TaskFragmentOrganizerState",
+    "file": "services/core/java/com/android/server/wm/TaskFragmentOrganizerController.java",
+    "line": 116
+   },
+   {
+    "kind": "class",
+    "symbol": "TaskOrganizerController.DeathRecipient",
+    "file": "services/core/java/com/android/server/wm/TaskOrganizerController.java",
+    "line": 76
+   },
+   {
+    "kind": "class",
+    "symbol": "TrustedPresentationListenerController.Listeners.ListenerDeathRecipient",
+    "file": "services/core/java/com/android/server/wm/TrustedPresentationListenerController.java",
+    "line": 58
+   },
+   {
+    "kind": "class",
+    "symbol": "WindowContainer.DeathRecipient",
+    "file": "services/core/java/com/android/server/wm/WindowContainer.java",
+    "line": 475
+   },
+   {
+    "kind": "class",
+    "symbol": "WindowContextListenerController.WindowContextListenerImpl.DeathRecipient",
+    "file": "services/core/java/com/android/server/wm/WindowContextListenerController.java",
+    "line": 385
+   },
+   {
+    "kind": "inherited",
+    "symbol": "RotationWatcherController.DisplayRotationWatcher",
+    "file": "services/core/java/com/android/server/wm/RotationWatcherController.java",
+    "line": 176
+   },
+   {
+    "kind": "inherited",
+    "symbol": "RotationWatcherController.ProposedRotationListener",
+    "file": "services/core/java/com/android/server/wm/RotationWatcherController.java",
+    "line": 186
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "core/tests/coretests/src/android/os/BinderDeathRecipientTest.java",
+    "line": 107
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/am/ActivityManagerService.java",
+    "line": 9479
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/pm/Installer.java",
+    "line": 170
+   },
+   {
+    "kind": "lambda",
+    "symbol": "this::unregisterRemoteAnimations",
+    "file": "services/core/java/com/android/server/wm/ActivityRecord.java",
+    "line": 8048
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/wm/BackgroundActivityStartController.java",
+    "line": 926
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/wm/DisplayContent.java",
+    "line": 727
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/wm/EmbeddedWindowController.java",
+    "line": 86
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/wm/ShellRoot.java",
+    "line": 58
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/wm/ShellRoot.java",
+    "line": 153
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/wm/TaskFpsCallbackController.java",
+    "line": 48
+   },
+   {
+    "kind": "lambda",
+    "symbol": "",
+    "file": "services/core/java/com/android/server/wm/TransitionController.java",
+    "line": 1577
+   }
+  ]
+ },
+ "H06": {
+  "java_method": "android.os.Process.killProcessGroup (native)",
+  "java_callers": [
+   "ActivityManagerService.finishAttachApplicationInner",
+   "AppZygote.stopZygoteLocked",
+   "KillHandler.handleMessage",
+   "ProcessList.handleProcessStartedLocked",
+   "ProcessList.killProcessGroup"
+  ],
+  "native_impl": {
+   "symbol": "android_os_Process_killProcessGroup",
+   "file": "core/jni/android_util_Process.cpp"
+  },
+  "native_callees": [
+   "jniThrowExceptionFmt",
+   "killProcessGroup"
+  ],
+  "evidence": "core/jni/android_util_Process.cpp:1397 {\"killProcessGroup\", \"(II)I\", (void*)android_os_Process_killProcessGroup}; body lines 1305-1313"
+ },
+ "H07": {
+  "target": "com.android.server.wm.DisplayRotation.setRotation",
+  "files": [
+   "services/core/java/com/android/server/wm/DisplayRotation.java",
+   "services/tests/wmtests/src/com/android/server/wm/AppCompatActivityRobot.java",
+   "services/tests/wmtests/src/com/android/server/wm/DisplayAreaGroupTest.java",
+   "services/tests/wmtests/src/com/android/server/wm/DisplayContentTests.java",
+   "services/tests/wmtests/src/com/android/server/wm/SizeCompatTests.java",
+   "services/tests/wmtests/src/com/android/server/wm/TestDisplayContent.java",
+   "services/tests/wmtests/src/com/android/server/wm/TransitionTests.java"
+  ],
+  "tests": [
+   "services/tests/wmtests/src/com/android/server/wm/AppCompatActivityRobot.java",
+   "services/tests/wmtests/src/com/android/server/wm/AppCompatAspectRatioOverridesTest.java",
+   "services/tests/wmtests/src/com/android/server/wm/DisplayAreaGroupTest.java",
+   "services/tests/wmtests/src/com/android/server/wm/DisplayContentTests.java",
+   "services/tests/wmtests/src/com/android/server/wm/DualDisplayAreaGroupPolicyTest.java",
+   "services/tests/wmtests/src/com/android/server/wm/SizeCompatTests.java",
+   "services/tests/wmtests/src/com/android/server/wm/TestDisplayContent.java",
+   "services/tests/wmtests/src/com/android/server/wm/TransitionTests.java",
+   "services/tests/wmtests/src/com/android/server/wm/TransparentPolicyTest.java"
+  ],
+  "file_distance": {
+   "services/core/java/com/android/server/wm/DisplayRotation.java": 0,
+   "services/tests/wmtests/src/com/android/server/wm/AppCompatActivityRobot.java": 1,
+   "services/tests/wmtests/src/com/android/server/wm/DisplayAreaGroupTest.java": 1,
+   "services/tests/wmtests/src/com/android/server/wm/DisplayContentTests.java": 1,
+   "services/tests/wmtests/src/com/android/server/wm/SizeCompatTests.java": 1,
+   "services/tests/wmtests/src/com/android/server/wm/TestDisplayContent.java": 1,
+   "services/tests/wmtests/src/com/android/server/wm/TransitionTests.java": 1,
+   "services/tests/wmtests/src/com/android/server/wm/DualDisplayAreaGroupPolicyTest.java": 2,
+   "services/tests/wmtests/src/com/android/server/wm/AppCompatAspectRatioOverridesTest.java": 3,
+   "services/tests/wmtests/src/com/android/server/wm/TransparentPolicyTest.java": 3
+  }
+ },
+ "H08": {
+  "fix_commit": "75f4458cb2",
+  "parent": "91edc7f69a86fc2566e812e6132c2fa035a668a4",
+  "files": [
+   "services/core/java/com/android/server/wm/ContentRecorder.java"
+  ],
+  "symbols": [
+   "ContentRecorder.retrieveRecordedWindowContainer"
+  ]
+ },
+ "H09": {
+  "registry": "com.android.server.LocalServices",
+  "rows": [
+   {
+    "interface": "DropBoxManagerInternal",
+    "impl": "DropBoxManagerInternalImpl",
+    "registered_at": "DropBoxManagerService.<init>",
+    "file": "services/core/java/com/android/server/DropBoxManagerService.java",
+    "line": 413,
+    "invoked_from": [
+     "BroadcastQueue.dumpToDropBoxLocked"
+    ]
+   },
+   {
+    "interface": "SensorNotificationService",
+    "impl": "SensorNotificationService",
+    "registered_at": "SensorNotificationService.onStart",
+    "file": "services/core/java/com/android/server/SensorNotificationService.java",
+    "line": 67,
+    "invoked_from": []
+   },
+   {
+    "interface": "StorageManagerInternal",
+    "impl": "StorageManagerInternalImpl",
+    "registered_at": "StorageManagerService.<init>",
+    "file": "services/core/java/com/android/server/StorageManagerService.java",
+    "line": 2018,
+    "invoked_from": [
+     "AppDataHelper.prepareAppDataPostCommitLIF",
+     "FreeStorageHelper.freeStorage",
+     "MovePackageHelper.prepareUserStorageForMove",
+     "PackageManagerService.clearApplicationUserDataLIF",
+     "ProcessList.startProcess",
+     "ProcessList.startProcessLocked",
+     "StorageEventHelper.loadPrivatePackagesInner",
+     "UserManagerService.onBeforeUnlockUser"
+    ]
+   },
+   {
+    "interface": "GestureLauncherService",
+    "impl": "GestureLauncherService",
+    "registered_at": "GestureLauncherService.onStart",
+    "file": "services/core/java/com/android/server/GestureLauncherService.java",
+    "line": 221,
+    "invoked_from": []
+   },
+   {
+    "interface": "CachedDeviceState.Readonly",
+    "impl": "Readonly",
+    "registered_at": "CachedDeviceStateService.onStart",
+    "file": "services/core/java/com/android/server/CachedDeviceStateService.java",
+    "line": 66,
+    "invoked_from": [
+     "LifeCycle.onBootPhase",
+     "Lifecycle.onBootPhase"
+    ]
+   },
+   {
+    "interface": "UiModeManagerInternal",
+    "impl": "LocalService",
+    "registered_at": "UiModeManagerService.onStart",
+    "file": "services/core/java/com/android/server/UiModeManagerService.java",
+    "line": 546,
+    "invoked_from": []
+   },
+   {
+    "interface": "BatteryManagerInternal",
+    "impl": "LocalService",
+    "registered_at": "BatteryService.onStart",
+    "file": "services/core/java/com/android/server/BatteryService.java",
+    "line": 491,
+    "invoked_from": [
+     "BatteryStatsService.systemServicesReady",
+     "CachedDeviceStateService.queryIsCharging",
+     "Injector.onSystemReady"
+    ]
+   },
+   {
+    "interface": "SerialManagerInternal",
+    "impl": "<anonymous>",
+    "registered_at": "Lifecycle.onStart",
+    "file": "services/core/java/com/android/server/SerialService.java",
+    "line": 83,
+    "invoked_from": []
+   },
+   {
+    "interface": "BinderCallsStatsService.Internal",
+    "impl": "Internal",
+    "registered_at": "LifeCycle.onStart",
+    "file": "services/core/java/com/android/server/BinderCallsStatsService.java",
+    "line": 271,
+    "invoked_from": []
+   },
+   {
+    "interface": "LooperStats",
+    "impl": "LooperStats",
+    "registered_at": "Lifecycle.onStart",
+    "file": "services/core/java/com/android/server/LooperStatsService.java",
+    "line": 210,
+    "invoked_from": []
+   },
+   {
+    "interface": "NotificationManagerInternal",
+    "impl": "<anonymous>",
+    "registered_at": "NotificationManagerService.onStart",
+    "file": "services/core/java/com/android/server/notification/NotificationManagerService.java",
+    "line": 2856,
+    "invoked_from": [
+     "Injector.onSystemReady",
+     "NotificationBackupHelper.<init>",
+     "NotificationBitmapJobService.onStartJob",
+     "NotificationHistoryJobService.onStartJob",
+     "ReviewNotificationPermissionsJobService.onStartJob",
+     "ServiceRecord.cancelNotification",
+     "ServiceRecord.postNotification",
+     "ServiceRecord.stripForegroundServiceFlagFromNotification",
+     "ServiceRecord.updateFgsHasNotificationPermission"
+    ]
+   }
+  ]
+ },
+ "H10": {
+  "entry": "ActivityManagerService.startService",
+  "sink": "ActiveServices.bringUpServiceLocked",
+  "path": [
+   "ActivityManagerService.startService",
+   "ActiveServices.startServiceLocked",
+   "ActiveServices.startServiceInnerLocked",
+   "ActiveServices.bringUpServiceLocked"
+  ],
+  "forks": [
+   "ActiveServices.deferServiceBringupIfFrozenLocked",
+   "ActiveServices.requestStartTargetPermissionsReviewIfNeededLocked"
+  ],
+  "evidence": "ActivityManagerService.java:13738 -> ActiveServices.java:918/929/939 (overload chain) -> 1157 -> 1301 -> 1523; forks at ActiveServices.java:1135 (frozen package: bring-up deferred, later 1440) and 1148 (permission review: bring-up after review, 1347)"
+ }
+}

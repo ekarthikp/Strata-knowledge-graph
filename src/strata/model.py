@@ -194,6 +194,7 @@ class Extraction:
     refs: list[RefRec] = field(default_factory=list)
     extractor: str = ""
     error: str | None = None
+    degraded: str | None = None  # indexed with a weaker fallback (e.g. a grammar too old for Strata's queries)
 
     def node(self, *a: Any, **kw: Any) -> NodeRec:
         n = NodeRec(*a, **kw)

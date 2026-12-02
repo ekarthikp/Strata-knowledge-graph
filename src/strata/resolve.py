@@ -111,6 +111,7 @@ class Resolver:
         self.ret_ty: dict[int, str] = {}
         self.np: dict[int, tuple[int, int]] = {}
         self.pt: dict[int, list[str]] = {}
+        self.pg: dict[int, list] = {}  # Java: type arguments of each parameter's type
         self.c_static: set[int] = set()
         self.c_alias: dict[str, set[str]] = defaultdict(set)
         self.c_mx: dict[str, list[str]] = {}
@@ -171,6 +172,8 @@ class Resolver:
                         self.np[nid] = tuple(p["np"])
                     if "pt" in p:
                         self.pt[nid] = p["pt"]
+                    if "pg" in p:
+                        self.pg[nid] = p["pg"]
                     if p.get("static"):
                         self.c_static.add(nid)
                     if p.get("constructor"):
@@ -209,10 +212,15 @@ class Resolver:
         if self.ar_ports or any(l == "arxml" for l in self.lang.values()):
             for ids in self.by_qname.values():
                 if len(ids) > 1:
-                    parts = sorted(i for i in ids if self.lang.get(i) == "arxml")
-                    if len(parts) > 1:
-                        for i in parts:
-                            self.ar_frags[i] = parts
+                    by_dir: dict[str, list[int]] = defaultdict(list)  # parts of one element live in one model folder
+                    for i in ids:
+                        if self.lang.get(i) == "arxml":
+                            by_dir[posixpath.dirname(self.path.get(i) or "")].append(i)
+                    for parts in by_dir.values():
+                        if len(parts) > 1:
+                            parts.sort()
+                            for i in parts:
+                                self.ar_frags[i] = parts
         # containment
         self.members: dict[int, dict[str, int]] = defaultdict(dict)
         self.parent: dict[int, int] = {}
@@ -844,6 +852,20 @@ class Resolver:
 
     def _named_type0(self, fid: int, cls: int | None, name: str) -> int | None:
         fam = _family(self.lang.get(fid))
+        if "." in name and fam == "jvm":  # `Outer.Inner`: the outer type, then its nested type
+            head, *rest = name.split(".")
+            c = self._named_type(fid, cls, head)
+            for part in rest:
+                if c is None:
+                    break
+                m = None
+                for k in self.mro(c):
+                    m = self.members.get(k, {}).get(part)
+                    if m is not None and self.kind.get(m) in _TYPELIKE:
+                        break
+                    m = None
+                c = m
+            return c if c is not None else self._named_type(fid, cls, rest[-1])
 
         def types(ids: Iterable[int]) -> list[int]:
             return [i for i in dict.fromkeys(ids) if self.kind.get(i) in _TYPELIKE and i not in self.namespaces]
@@ -955,6 +977,13 @@ class Resolver:
                 return None, ext
             t, found = self._field_class(base, e[2])
             return t, t is None
+        if op == "lt":  # a lambda parameter of a lambda assigned to a declared functional type
+            return self._fi_param_class(fid, cls, e[1], e[2] or [], e[3]), False
+        if op == "lp":  # a lambda parameter: typed by the functional parameter of the method it is passed to
+            m = self._call_target(src, fid, cls, e[1], depth + 1)
+            if m is None:
+                return None, False
+            return self._lambda_param_class(m, e[2], e[3]), False
         if op == "call":
             argc = e[3] if len(e) > 3 else None
             if e[1] is None:
@@ -978,6 +1007,51 @@ class Resolver:
             t = self._ret_class(m)
             return t, t is None
         return None, False
+
+    def _call_target(self, src: int, fid: int, cls: int | None, e: list | None, depth: int = 0) -> int | None:
+        """The method a ["call", receiver, name, argc] expression calls, or None."""
+        if not e or e[0] != "call" or depth > 8:
+            return None
+        argc = e[3] if len(e) > 3 else None
+        if e[1] is None:
+            for c in self._outer(cls):
+                m = self._pick(c, e[2], argc)
+                if m is not None:
+                    return m
+            return None
+        base, _ = self._gx(src, fid, cls, e[1], depth + 1)
+        return self._pick(base, e[2], argc) if base is not None else None
+
+    _NO_OBJ_ARG = re.compile(r"^(Int|Long|Double|Boolean)(Function|Consumer|Predicate|UnaryOperator|BinaryOperator|Supplier)$")
+
+    def _lambda_param_class(self, m: int, idx: int, i: int) -> int | None:
+        """Class of parameter ``i`` of a lambda passed as argument ``idx`` of method ``m``."""
+        fid = self.file_of.get(m)
+        if fid is None or idx < 0:
+            return None
+        par = self.parent.get(m)
+        owner = par if self.kind.get(par or -1) in _TYPELIKE else None
+        pt = self.pt.get(m) or []
+        pg = self.pg.get(m) or []
+        fi = pt[idx] if idx < len(pt) else None
+        args = pg[idx] if idx < len(pg) else []
+        return self._fi_param_class(fid, owner, fi, args, i)
+
+    def _fi_param_class(self, fid: int, owner: int | None, fi: str | None, args: list, i: int) -> int | None:
+        """Class of parameter ``i`` of a lambda whose functional interface type is ``fi<args>``."""
+        if args and fi and not self._NO_OBJ_ARG.match(fi):
+            # Consumer<T>, Function<T, R>, BiConsumer<T, U>, Predicate<T>, ...: parameter i is type argument i
+            ta = args[i] if i < len(args) else None
+            return self._named_type(fid, owner, ta) if ta and ta != "?" else None
+        if fi and fi not in ("?", "[]"):  # an interface of ours with a single method: its parameter i
+            c = self._named_type(fid, owner, fi)
+            if c is not None and self.kind.get(c) == K.INTERFACE:
+                ms = [x for x in self.members.get(c, {}).values() if self.kind.get(x) == K.METHOD]
+                if len(ms) == 1:
+                    mpt = self.pt.get(ms[0]) or []
+                    if i < len(mpt) and mpt[i] not in ("?", "[]"):
+                        return self._named_type(self.file_of.get(ms[0], fid), c, mpt[i])
+        return None
 
     def _closest(self, fid: int, cands: list[int]) -> list[int]:
         if len(cands) <= 1:
@@ -1453,14 +1527,10 @@ class Resolver:
             self.oracle_hits = 0
             self._out: dict[tuple, list] = {}
             for phase in _PHASES:
-                q = (f"SELECT src_uid, type, name, candidates, line, count, props FROM refs "
-                     f"WHERE type IN ({','.join('?' * len(phase))})")  # fmt: skip
-                for src_uid, rtype, name, cands_s, line, count, props_s in self.db.execute(q, phase).fetchall():
+                for _aid, src_uid, rtype, name, cands, line, count, props in self.s.iter_refs(phase):
                     src = self.uid2id.get(src_uid)
                     if src is None:
                         continue
-                    cands = json.loads(cands_s) if cands_s else []
-                    props = json.loads(props_s) if props_s else {}
                     stats["refs"] += 1
                     if rtype.startswith("AR_"):
                         ok = self._ar(src, rtype, cands, props, line)
@@ -1474,7 +1544,7 @@ class Resolver:
                     if not ok:
                         stats[f"unresolved:{rtype}"] += 1
                         if len(self.unresolved_sample) < self.sample_size:
-                            self.unresolved_sample.append((src_uid, rtype, name, cands_s, line))
+                            self.unresolved_sample.append((src_uid, rtype, name, json.dumps(cands, separators=(",", ":")), line))
             self._overrides()
             self._declares()
             self._ar_fragments()
@@ -1640,6 +1710,8 @@ class Resolver:
             etype = self._edge_type(rtype, k, partial)
             if etype is None:
                 continue
+            if etype == E.INHERITS and k == K.INTERFACE and self.kind.get(src) == K.CLASS and self.lang.get(src) == "java":
+                etype = E.IMPLEMENTS  # `new Runnable() { ... }`: an anonymous class implementing an interface
             if dst == src and etype != E.CALLS:
                 ok = True
                 continue
@@ -1675,12 +1747,24 @@ class Resolver:
                         break
 
     # ------------------------------------------------------------- AUTOSAR
-    def _ar_node(self, path: str | None) -> int | None:
-        """Node at an AUTOSAR path (``/Components/Sensor/SpeedOut``), in any indexed ARXML file."""
+    def _ar_node(self, path: str | None, near: int | None = None) -> int | None:
+        """Node at an AUTOSAR path (``/Components/Sensor/SpeedOut``). One model is often several files in one
+        folder, and one repository often holds several models that reuse the same paths, so the definition
+        nearest to the reference wins: the same file, then the same folder, then the closest folder."""
         if not path:
             return None
         ids = [i for i in self.by_qname.get(path.strip("/").replace("/", "."), ()) if self.lang.get(i) == "arxml"]
-        return min(ids) if ids else None  # (split over files: the first part stands for the element)
+        if len(ids) <= 1 or near is None:
+            return min(ids) if ids else None
+        fid = self.file_of.get(near, near)
+        here = [i for i in ids if self.file_of.get(i) == fid]
+        if here:
+            return min(here)
+        d = posixpath.dirname(self.path.get(fid) or "")
+        same = [i for i in ids if posixpath.dirname(self.path.get(i) or "") == d]
+        if same:
+            return min(same)
+        return min(self._closest(fid, ids) or ids)
 
     def _ar(self, src: int, rtype: str, cands: list, props: dict, line: int | None) -> bool:
         path = cands[0][1] if cands else None
@@ -1690,15 +1774,16 @@ class Resolver:
             fns = [i for i in self.g_name.get(("c", path.lstrip("/")), ())
                    if self.kind[i] == K.FUNCTION and i not in self.macro_nodes]  # fmt: skip
             fns = self._closest(self.file_of.get(src, src), fns)[:3]
+            etype = props.get("as") or E.CALLS  # a runnable calls its symbol; a configured callback refers to it
             comp = src
-            while comp is not None and self.kind.get(comp) != K.COMPONENT:
+            while etype == E.CALLS and comp is not None and self.kind.get(comp) != K.COMPONENT:
                 comp = self.parent.get(comp)
             for fn in fns:
-                self._put(src, fn, E.CALLS, 0.95 if len(fns) == 1 else 0.7, line, 1)
-                if comp is not None and fn in self.file_of:
+                self._put(src, fn, etype, 0.95 if len(fns) == 1 else 0.7, line, 1)
+                if etype == E.CALLS and comp is not None and fn in self.file_of:
                     self.ar_swc_of_file[self.file_of[fn]].add(comp)
             return bool(fns)
-        dst = self._ar_node(path)
+        dst = self._ar_node(path, src)
         if rtype == "AR_REF":
             etype = props.get("as") or E.REFERENCES
             if dst is None:  # defined in a file that is not indexed: keep the reference, with its path
@@ -1713,7 +1798,7 @@ class Resolver:
             return True
         if dst is None:
             return False
-        other = self._ar_node(props.get("to") if rtype == "AR_CONNECT" else props.get("runnable"))
+        other = self._ar_node(props.get("to") if rtype == "AR_CONNECT" else props.get("runnable"), src)
         if other is None:
             return False
         if rtype == "AR_CONNECT":  # provider port -> requester port; or the two ends of a mapping
@@ -1864,11 +1949,11 @@ class Resolver:
         dead = ("SELECT id FROM nodes WHERE kind='external' AND artifact_id IS NULL "
                 "AND id NOT IN (SELECT dst FROM edges WHERE type!='CONTAINS')")
         d.execute(f"DELETE FROM edges WHERE dst IN ({dead})")
-        d.execute(f"DELETE FROM fts WHERE rowid IN ({dead})")
+        self.s.delete_texts_of(dead)
         d.execute("DELETE FROM nodes WHERE kind='external' AND artifact_id IS NULL "
                   "AND id NOT IN (SELECT dst FROM edges)")
         deadp = ("SELECT id FROM nodes WHERE kind='package' AND artifact_id IS NULL "
                  "AND id NOT IN (SELECT dst FROM edges) AND id NOT IN (SELECT src FROM edges)")
-        d.execute(f"DELETE FROM fts WHERE rowid IN ({deadp})")
+        self.s.delete_texts_of(deadp)
         d.execute("DELETE FROM nodes WHERE kind='package' AND artifact_id IS NULL "
                   "AND id NOT IN (SELECT dst FROM edges) AND id NOT IN (SELECT src FROM edges)")

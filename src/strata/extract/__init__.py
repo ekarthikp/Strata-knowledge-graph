@@ -58,7 +58,16 @@ def run(key: str, ctx: FileCtx) -> Extraction:
         if key == "python":
             from . import python_ast
 
-            return python_ast.extract(ctx)
+            ex = python_ast.extract(ctx)
+            if ex.error and ex.error.split(":", 1)[0] in ("SyntaxError", "TabError", "IndentationError"):
+                # Python 2, or mixed tabs: tree-sitter still reads its definitions and calls
+                from . import treesitter
+
+                why = ex.error
+                ex = treesitter.extract(ctx, lang="python")
+                if ex.nodes:
+                    ex.nodes[0].props["fallback"] = f"tree-sitter; ast failed with {why[:160]}"
+            return ex
         if key == "treesitter":
             from . import treesitter
 

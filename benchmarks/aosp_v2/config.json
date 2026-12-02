@@ -1,0 +1,42 @@
+{
+ "snap": "/tmp/aosp/snap",
+ "db": "/tmp/aosp/strata.db",
+ "pinned_commit": "1cdfff555f4a21f71ccc978290e2e212e2f8b168",
+ "questions": {
+  "H01": {
+   "limit_min": 15
+  },
+  "H02": {
+   "limit_min": 15
+  },
+  "H03": {
+   "limit_min": 10
+  },
+  "H04": {
+   "limit_min": 15
+  },
+  "H05": {
+   "limit_min": 15
+  },
+  "H06": {
+   "limit_min": 20
+  },
+  "H07": {
+   "limit_min": 20
+  },
+  "H08": {
+   "limit_min": 20,
+   "snap": "/tmp/aosp/snap_h08",
+   "db": "/tmp/aosp/strata_h08.db",
+   "commit": "91edc7f69a86fc2566e812e6132c2fa035a668a4",
+   "db_v2": "/tmp/aosp/strata_h08_v2.db"
+  },
+  "H09": {
+   "limit_min": 20
+  },
+  "H10": {
+   "limit_min": 25
+  }
+ },
+ "db_v2": "/tmp/aosp/strata_v2.db"
+}

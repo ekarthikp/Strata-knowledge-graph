@@ -1,0 +1,1 @@
+base bf4acf8 + uncommitted diff sha256 52d2871481b3 (repeats 2-3: lambda parameters, qualified supertypes, comments not counted as arguments, overload choice with >6 arguments, deeper call-chain search)

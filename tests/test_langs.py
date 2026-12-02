@@ -361,10 +361,32 @@ def test_arxml_model_edges(arkg):
     assert ("Components.SpeedSensor.IB_SpeedSensor.Run10ms", "Interfaces.SpeedIf.Speed") in _ar(arkg, "WRITES")
     assert ("Components.Controller.IB_Controller.OnSpeed", "Interfaces.SpeedIf.Speed") in _ar(arkg, "READS")
     assert ("Components.Controller.IB_Controller.SetEvent_Server", "Interfaces.DiagIf.SetEvent") in _ar(arkg, "IMPLEMENTS")
-    assert ("EcuConfig.Com.ComSignal_Speed", "EcuConfig.Com.ComIPdu_Speed") in _ar(arkg, "REFERENCES")
+    ref = ("EcuConfig.Com.ComSignal_Speed.ComSystemTemplateSystemSignalRef", "EcuConfig.Com.ComIPdu_Speed")
+    assert ref in _ar(arkg, "REFERENCES")  # a reference value is a parameter node pointing at its target
     sig = arkg.node("/EcuConfig/Com/ComSignal_Speed")
     assert sig["props"]["def"] == "ComSignal" and "ComBitSize = 16" in sig["code"]
+    assert sig["props"]["ComBitSize"] == "16"  # queryable: MATCH (c {def:"ComSignal"}) WHERE c.ComBitSize = "16"
     assert arkg.resolve("/Interfaces/SpeedIf").props["ar"] == "SENDER-RECEIVER-INTERFACE"
+
+
+def test_arxml_keeps_every_property_and_parameter(arkg):
+    from strata.structure import ar_values, render_ar, render_ar_values
+
+    bits = arkg.resolve("/EcuConfig/Com/ComSignal_Speed/ComBitSize")
+    assert bits.kind == "field" and bits.props["value"] == "16" and bits.props["def"].endswith("/ComSignal/ComBitSize")
+    text = render_ar(arkg, "/EcuConfig/Com/ComSignal_Speed")
+    assert "ComBitSize = 16" in text and "ComSystemTemplateSystemSignalRef -> /EcuConfig/Com/ComIPdu_Speed" in text
+    port = render_ar(arkg, "/Components/SpeedSensor/SpeedOut")
+    assert "provided-interface-tref: /Interfaces/SpeedIf" in port and "referred to by" in port
+    arg = render_ar(arkg, "/Interfaces/DiagIf/SetEvent")  # nested properties are kept, not only direct ones
+    assert "arguments/argument-data-prototype" not in arg  # (the argument is an element of its own)
+    assert "direction: IN" in render_ar(arkg, "/Interfaces/DiagIf/SetEvent/EventId")
+    v = ar_values(arkg, "ComBitSize")
+    assert v["total"] == 1 and list(v["by_value"]) == ["16"]
+    assert "/EcuConfig/Com/ComSignal_Speed" in render_ar_values(v)
+    assert ar_values(arkg, "PERIOD")["by_value"].get("0.01")  # a property of a non-configuration element
+    long = arkg.resolve("/Interfaces/SpeedIf")
+    assert "Vehicle speed in 0.01 km/h" in (arkg.store.text(long.id)[1] or "")
 
 
 def test_arxml_split_relative_and_unresolved_references(arkg):
@@ -390,3 +412,137 @@ def test_arxml_is_linked_to_c_code(arkg):
     assert sig.startswith("FUNC(void, SpeedSensor_CODE)")       # shown as written, not as parsed
     chain = arkg.connections("src/Controller.c", "src/SpeedSensor.c")
     assert chain["chain"] and any(h["from"].endswith(".arxml") or h["to"].endswith(".arxml") for h in chain["chain"])
+
+
+_ECUC = """<?xml version="1.0" encoding="UTF-8"?>
+<AUTOSAR xmlns="http://autosar.org/schema/r4.0"><AR-PACKAGES><AR-PACKAGE><SHORT-NAME>Ecuc</SHORT-NAME><ELEMENTS>
+<ECUC-MODULE-CONFIGURATION-VALUES><SHORT-NAME>Cfg</SHORT-NAME><CONTAINERS>
+ <ECUC-CONTAINER-VALUE><SHORT-NAME>Pdu_A</SHORT-NAME><DEFINITION-REF DEST="ECUC-PARAM-CONF-CONTAINER-DEF">/AUTOSAR/EcucDefs/EcuC/Pdu</DEFINITION-REF>
+ </ECUC-CONTAINER-VALUE>
+ <ECUC-CONTAINER-VALUE><SHORT-NAME>TxPdu_0</SHORT-NAME><DEFINITION-REF DEST="ECUC-PARAM-CONF-CONTAINER-DEF">/AUTOSAR/EcucDefs/CanIf/CanIfTxPduCfg</DEFINITION-REF>
+  <PARAMETER-VALUES><ECUC-NUMERICAL-PARAM-VALUE><DEFINITION-REF DEST="ECUC-INTEGER-PARAM-DEF">/AUTOSAR/EcucDefs/CanIf/CanIfTxPduCfg/CanIfTxPduCanId</DEFINITION-REF><VALUE>7</VALUE></ECUC-NUMERICAL-PARAM-VALUE></PARAMETER-VALUES>
+  <REFERENCE-VALUES><ECUC-REFERENCE-VALUE><DEFINITION-REF DEST="ECUC-REFERENCE-DEF">/AUTOSAR/EcucDefs/CanIf/CanIfTxPduCfg/CanIfTxPduRef</DEFINITION-REF><VALUE-REF DEST="ECUC-CONTAINER-VALUE">Ecuc/Cfg/Pdu_A</VALUE-REF></ECUC-REFERENCE-VALUE></REFERENCE-VALUES>
+ </ECUC-CONTAINER-VALUE>
+ <ECUC-CONTAINER-VALUE><SHORT-NAME>Alarm1</SHORT-NAME><DEFINITION-REF DEST="ECUC-PARAM-CONF-CONTAINER-DEF">/AUTOSAR/EcucDefs/Os/OsAlarm</DEFINITION-REF>
+  <SUB-CONTAINERS><ECUC-CONTAINER-VALUE><SHORT-NAME>OsAlarmAction</SHORT-NAME><DEFINITION-REF DEST="ECUC-CHOICE-CONTAINER-DEF">/AUTOSAR/EcucDefs/Os/OsAlarm/OsAlarmAction</DEFINITION-REF>
+   <SUB-CONTAINERS><ECUC-CONTAINER-VALUE><SHORT-NAME>OsAlarmCallback</SHORT-NAME><DEFINITION-REF DEST="ECUC-PARAM-CONF-CONTAINER-DEF">/AUTOSAR/EcucDefs/Os/OsAlarm/OsAlarmAction/OsAlarmCallback</DEFINITION-REF>
+    <PARAMETER-VALUES><ECUC-TEXTUAL-PARAM-VALUE><DEFINITION-REF DEST="ECUC-FUNCTION-NAME-DEF">/AUTOSAR/EcucDefs/Os/OsAlarm/OsAlarmAction/OsAlarmCallback/OsAlarmCallbackName</DEFINITION-REF><VALUE>TickCb</VALUE></ECUC-TEXTUAL-PARAM-VALUE></PARAMETER-VALUES>
+   </ECUC-CONTAINER-VALUE></SUB-CONTAINERS>
+  </ECUC-CONTAINER-VALUE></SUB-CONTAINERS>
+ </ECUC-CONTAINER-VALUE>
+</CONTAINERS></ECUC-MODULE-CONFIGURATION-VALUES></ELEMENTS></AR-PACKAGE></AR-PACKAGES></AUTOSAR>
+"""
+
+
+def test_ecuc_slashless_refs_nested_values_callbacks_and_py2(tmp_path):
+    from strata.structure import Structure, ar_values, render_ar, render_callers
+
+    kg = build(tmp_path, {
+        "cfg/os.arxml": _ECUC,
+        "cfg/other.arxml": _ECUC.replace("<VALUE>7</VALUE>", "<VALUE>9</VALUE>"),
+        "src/cb.h": "void TickCb(void);\n",
+        "src/cb.c": '#include "cb.h"\nvoid TickCb(void)\n{\n    tick();\n}\n',
+        "tools/old.py": "def gen(x):\n    print 'gen', x\n    return helper(x)\n\ndef helper(x):\n    return x\n",
+    })
+    # a reference written without its leading slash still binds to the container
+    pdu = render_ar(kg, "cfg/os.arxml:/Ecuc/Cfg/Pdu_A")
+    assert "/Ecuc/Cfg/TxPdu_0/CanIfTxPduRef" in pdu
+    # a container with a few sub-containers shows their values too
+    alarm = render_ar(kg, "cfg/os.arxml:/Ecuc/Cfg/Alarm1")
+    assert "nested values:" in alarm and "OsAlarmCallbackName = TickCb" in alarm
+    # values can be narrowed to one file
+    assert list(ar_values(kg, "CanIfTxPduCanId", under="cfg/other.arxml")["by_value"]) == ["9"]
+    assert sorted(ar_values(kg, "CanIfTxPduCanId", under="cfg")["by_value"]) == ["7", "9"]
+    # callers of a configured callback: the prototype is a declaration, the ARXML line names its parameter
+    text = render_callers(Structure(kg).callers("src/cb.c:TickCb"))
+    assert "1 declaration line" in text and "OsAlarmCallback/OsAlarmCallbackName" in text and "NOT linked" not in text
+    # Python 2 is read with tree-sitter instead of failing
+    assert ("gen", "helper") in {(a, b) for a, b in kg.store.db.execute(
+        "SELECT s.name, d.name FROM edges e JOIN nodes s ON s.id=e.src JOIN nodes d ON d.id=e.dst WHERE e.type='CALLS'")}
+
+
+def test_java_lambda_params_and_qualified_supertypes(tmp_path):
+    kg = build(tmp_path, {
+        "src/p/Robot.java": "package p;\nimport java.util.function.Consumer;\npublic class Robot {\n"
+                            "  void applyOn(Consumer<Target> c) { c.accept(new Target()); }\n"
+                            "  void each(Visitor v) { v.visit(new Target()); }\n}\n",
+        "src/p/Target.java": "package p;\npublic class Target {\n  void rotate(int r) {}\n  void spin() {}\n}\n",
+        "src/p/Visitor.java": "package p;\npublic interface Visitor {\n  void visit(Target t);\n}\n",
+        "src/p/Test.java": "package p;\npublic class Test {\n  void run(Robot robot) {\n"
+                           "    robot.applyOn((a) -> { a.rotate(90); });\n    robot.each(t -> t.spin());\n  }\n}\n",
+        "src/p/Outer.java": "package p;\npublic class Outer {\n  public interface Listener { void on(); }\n}\n",
+        "src/p/User.java": "package p;\npublic class User {\n  private class Listener implements Outer.Listener {\n"
+                           "    public void on() {}\n  }\n}\n",
+    })
+    calls = {(a, b) for a, b in kg.store.db.execute(
+        "SELECT s.qname, d.qname FROM edges e JOIN nodes s ON s.id=e.src JOIN nodes d ON d.id=e.dst WHERE e.type='CALLS'")}
+    assert ("p.Test.run", "p.Target.rotate") in calls      # lambda parameter typed by Consumer<Target>
+    assert ("p.Test.run", "p.Target.spin") in calls        # by the single method of interface Visitor
+    impl = {(a, b) for a, b in kg.store.db.execute(
+        "SELECT s.qname, d.qname FROM edges e JOIN nodes s ON s.id=e.src JOIN nodes d ON d.id=e.dst WHERE e.type='IMPLEMENTS'")}
+    assert ("p.User.Listener", "p.Outer.Listener") in impl  # not taken for its own supertype
+
+
+def test_java_fixtures_mocks_and_deep_tests(tmp_path):
+    kg = build(tmp_path, {
+        "src/p/Rotation.java": "package p;\npublic class Rotation {\n  public void setRotation(int r) {}\n}\n",
+        "src/p/Win.java": "package p;\npublic class Win {\n  public boolean isVisible() { return true; }\n}\n",
+        "src/p/Pred.java": "package p;\npublic interface Pred<T> {\n  boolean test(T t);\n}\n",
+        "src/p/Display.java": "package p;\npublic class Display {\n  Rotation rot = new Rotation();\n"
+                              "  Pred<Win> visible = w -> w.isVisible();\n  public static class Builder {\n"
+                              "    public Builder size(int s) { return this; }\n    public Display build() { return new Display(); }\n  }\n}\n",
+        "tests/p/TestDisplay.java": "package p;\npublic class TestDisplay extends Display {\n"
+                                    "  TestDisplay() { rot.setRotation(0); }\n  public static class Builder {\n"
+                                    "    public TestDisplay build() { return new TestDisplay(); }\n  }\n}\n",
+        "tests/p/Base.java": "package p;\npublic class Base {\n"
+                             "  TestDisplay newDisplay() { return new TestDisplay.Builder().build(); }\n}\n",
+        "tests/p/FooTest.java": "package p;\nimport static org.mockito.Mockito.*;\npublic class FooTest extends Base {\n"
+                                "  public void testA() { newDisplay(); }\n"
+                                "  public void testB() { Win w = mock(Win.class); verify(w).isVisible(); doReturn(true).when(w).isVisible(); }\n}\n",
+    })
+    calls = {(a, b) for a, b in kg.store.db.execute(
+        "SELECT s.qname, d.qname FROM edges e JOIN nodes s ON s.id=e.src JOIN nodes d ON d.id=e.dst WHERE e.type='CALLS'")}
+    assert ("p.Base.newDisplay", "p.TestDisplay.Builder.build") in calls   # `new TestDisplay.Builder()` is not Display.Builder
+    assert ("p.Display.visible", "p.Win.isVisible") in calls               # lambda assigned to a Pred<Win> field
+    assert ("p.FooTest.testB", "p.Win.isVisible") in calls                 # verify(w).isVisible(), doReturn().when(w)
+    imp = kg.impact("p.Rotation.setRotation")                              # depth 3 by default...
+    files = {t["loc"].split(":")[0] for t in imp["tests_to_run"]}
+    assert "tests/p/FooTest.java" in files and imp["summary"]["tests_found_past_depth"] >= 1  # ...tests found past it
+
+
+def test_compact_store_and_v1_migration(tmp_path):
+    import sqlite3
+
+    from strata.store import Store
+
+    kg = build(tmp_path, {"src/a.py": "def f():\n    '''Doc.'''\n    return g()\n\ndef g():\n    return 1\n"})
+    db = kg.store.db
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
+    assert "refpacks" in names and "texts" in names and "refs" not in names
+    assert db.execute("SELECT count(*) FROM vectors").fetchone()[0] == 0       # no lexical vectors by default
+    assert "Doc." in kg.store.text(kg.resolve("a.f").id)[1]
+    assert kg.store.ref_count() > 0 and any(r[3] == "g" for r in kg.store.iter_refs())
+    # a schema-1 file (a row per reference, text inside the FTS table) is upgraded when opened for writing
+    old = tmp_path / "old.db"
+    c = sqlite3.connect(old)
+    c.executescript("""
+      CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES('schema_version','1');
+      CREATE TABLE nodes(id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, name TEXT NOT NULL,
+        qname TEXT, source_id INTEGER, artifact_id INTEGER, path TEXT, start_line INTEGER, end_line INTEGER, lang TEXT, props TEXT);
+      INSERT INTO nodes VALUES(1,'s:a.py::f','function','f','a.f',1,1,'a.py',1,3,'python',NULL);
+      CREATE TABLE refs(id INTEGER PRIMARY KEY, artifact_id INTEGER, src_uid TEXT NOT NULL, type TEXT NOT NULL,
+        name TEXT NOT NULL, candidates TEXT, line INTEGER, count INTEGER NOT NULL DEFAULT 1, props TEXT);
+      INSERT INTO refs VALUES(1,1,'s:a.py::f','CALLS','g','[["g","g",0.0]]',3,1,'{"lang":"python"}');
+      CREATE VIRTUAL TABLE fts USING fts5(name, qname, tokens, signature, doc, body, tokenize='porter unicode61');
+      INSERT INTO fts(rowid,name,qname,tokens,signature,doc,body) VALUES(1,'f','a.f','f','def f()','Doc.','return g()');
+    """)
+    c.commit()
+    c.close()
+    ro = Store(old, read_only=True)                                            # read-only: served as it is
+    assert ro.text(1)[1] == "Doc." and [r[3] for r in ro.iter_refs()] == ["g"]
+    ro.close()
+    st = Store(old)                                                            # writable: upgraded once
+    names = {r[0] for r in st.db.execute("SELECT name FROM sqlite_master")}
+    assert "refs" not in names and st.text(1) == ("def f()", "Doc.", "return g()")
+    assert [r[1:4] for r in st.iter_refs()] == [("s:a.py::f", "CALLS", "g")]
+    assert st.db.execute("SELECT rowid FROM fts WHERE fts MATCH 'doc'").fetchall() == [(1,)]

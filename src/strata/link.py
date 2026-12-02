@@ -227,11 +227,18 @@ class Linker:
             self.out: dict[tuple, list] = {}
             fn_tables: dict[int, set] = defaultdict(set)
             str_refs: list[tuple[int, str, str, int | None, int | None]] = []
-            q = (f"SELECT n.id, n.artifact_id, n.source_id, r.type, r.name, r.candidates, r.line, r.count, r.props "
-                 f"FROM refs r JOIN nodes n ON n.uid = r.src_uid WHERE r.type IN ({','.join('?' * len(_LINK_TYPES))})")  # fmt: skip
-            for src, art, sid, rtype, name, cands_s, line, count, props_s in self.db.execute(q, _LINK_TYPES).fetchall():
-                cands = json.loads(cands_s) if cands_s else []
-                props = json.loads(props_s) if props_s else {}
+            link_refs = list(self.s.iter_refs(_LINK_TYPES))
+            where: dict[str, tuple] = {}
+            uids = sorted({r[1] for r in link_refs})
+            for k in range(0, len(uids), 900):
+                part = uids[k:k + 900]
+                for u, i, a, sd in self.db.execute(f"SELECT uid, id, artifact_id, source_id FROM nodes WHERE uid IN "
+                                                   f"({','.join('?' * len(part))})", part):  # fmt: skip
+                    where[u] = (i, a, sd)
+            for _aid, src_uid, rtype, name, cands, line, count, props in link_refs:
+                if src_uid not in where:
+                    continue
+                src, art, sid = where[src_uid]
                 stats[f"refs:{rtype}"] += 1
                 if rtype in (E.MENTIONS, E.DOCUMENTS):
                     style = props.get("style", "plain")
@@ -483,7 +490,7 @@ class Linker:
         # placeholder tables nobody refers to any more
         dead = ("SELECT id FROM nodes WHERE kind='table' AND artifact_id IS NULL AND uid LIKE 'table:%' "
                 "AND id NOT IN (SELECT dst FROM edges) AND id NOT IN (SELECT src FROM edges)")
-        self.db.execute(f"DELETE FROM fts WHERE rowid IN ({dead})")
+        self.s.delete_texts_of(dead)
         self.db.execute("DELETE FROM nodes WHERE kind='table' AND artifact_id IS NULL AND uid LIKE 'table:%' "
                         "AND id NOT IN (SELECT dst FROM edges) AND id NOT IN (SELECT src FROM edges)")
         self.s._uid_cache.clear()

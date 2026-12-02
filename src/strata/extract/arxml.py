@@ -26,6 +26,7 @@ The file is read as a stream (ECU extracts run to hundreds of megabytes), with l
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 from xml.parsers import expat
 
@@ -82,17 +83,31 @@ _PAIRS = {
 }  # fmt: skip
 
 
+# ECU configuration values: no SHORT-NAME, named by the parameter definition they set (AUTOSAR 4 and 3 spellings)
+def _is_ecuc_value(tag: str) -> bool:
+    return tag.endswith(("-PARAM-VALUE", "-PARAMETER-VALUE")) or tag in (
+        "ECUC-REFERENCE-VALUE", "ECUC-INSTANCE-REFERENCE-VALUE", "REFERENCE-VALUE", "INSTANCE-REFERENCE-VALUE")
+
+
+# Wrapper levels that add nothing to a property's name: `SW-DATA-DEF-PROPS-VARIANTS/SW-DATA-DEF-PROPS-CONDITIONAL`
+_NOISE = re.compile(r"-(VARIANTS|CONDITIONAL)$")
+MAX_BODY = 2_000_000
+MAX_FLAT = 200
+
+
 class _Frame:
-    __slots__ = ("tag", "line", "name", "path", "rec", "uid", "inline", "refs", "vals", "params", "dest", "text",
-                 "base", "bases")  # fmt: skip
+    __slots__ = ("tag", "line", "name", "path", "rec", "uid", "inline", "refs", "vals", "lines", "flat", "dest",
+                 "text", "base", "bases", "ecuc")  # fmt: skip
 
     def __init__(self, tag: str, line: int, dest: str | None, base: str | None = None) -> None:
         self.tag, self.line, self.dest, self.base = tag, line, dest, base
         self.name = self.path = self.rec = self.uid = None
         self.inline = False
+        self.ecuc = _is_ecuc_value(tag)
         self.refs: dict[str, str] = {}
         self.vals: dict[str, str] = {}
-        self.params: list[str] = []
+        self.lines: list[str] = []          # every property of an addressable element, in document order
+        self.flat: dict[str, Any] = {}      # the same, keyed by leaf name, for queries
         self.text: list[str] | None = []
         self.bases: dict[str, str] | None = None  # reference bases declared by a package: label -> path
 
@@ -136,6 +151,47 @@ def extract(ctx: FileCtx) -> Extraction:
         else:
             r.count += 1
 
+    def relpath(own: _Frame, leaf: _Frame) -> str:
+        """Name of a property relative to its element: the tags in between, inline elements with their name."""
+        parts = []
+        for x in stack[stack.index(own) + 1 :] + [leaf]:
+            if _NOISE.search(x.tag):
+                continue
+            parts.append(f"{x.tag}[{x.name}]" if x.inline and x.name else x.tag)
+        return "/".join(parts).lower()
+
+    def record(own: _Frame, leaf: _Frame, value: str) -> None:
+        own.lines.append(f"{relpath(own, leaf)}: {value}")
+        key = leaf.tag.lower().replace("-", "_")
+        if key in own.flat:
+            cur = own.flat[key]
+            if isinstance(cur, list):
+                if len(cur) < 50:
+                    cur.append(value[:300])
+            else:
+                own.flat[key] = [cur, value[:300]]
+        elif len(own.flat) < MAX_FLAT:
+            own.flat[key] = value[:300]
+
+    def make_param(f: _Frame, defpath: str, deftype: str = "") -> None:
+        """An ECU configuration value becomes a node once its definition (and so its name) is known."""
+        up = owner()
+        name = defpath.rstrip("/").rsplit("/", 1)[-1] or "?"
+        f.name = name
+        f.path = (up.path if up is not None and up.path else "") + "/" + name
+        uid = f"{ctx.uid}::{f.path}"
+        k = 2
+        while uid in uids:
+            uid = f"{ctx.uid}::{f.path}#{k}"
+            k += 1
+        uids.add(uid)
+        f.uid = uid
+        f.rec = ex.node(uid, K.FIELD, name, f.path.strip("/").replace("/", "."), ctx.relpath, f.line, f.line, "arxml",
+                        {"ar": f.tag, "ar_path": f.path, "def": defpath, "ecuc": True,
+                         **({"def_type": deftype} if deftype else {})}, signature=name)  # fmt: skip
+        ex.edge(up.uid if up is not None else ctx.uid, uid, E.CONTAINS)
+        counts[f.tag] = counts.get(f.tag, 0) + 1
+
     def start(tag: str, attrs: dict) -> None:
         tag = tag.rsplit(":", 1)[-1]
         if stack:
@@ -151,6 +207,8 @@ def extract(ctx: FileCtx) -> Extraction:
                 root = p.bases.get(f.base or "")
                 if root is not None:
                     return root.rstrip("/") + "/" + text
+        if not f.base:  # no base named and none in force: some generators leave out the leading slash
+            return "/" + text
         return None
 
     def chars(data: str) -> None:
@@ -217,12 +275,19 @@ def extract(ctx: FileCtx) -> Extraction:
                     break
             if tag == "DEFINITION-REF":  # what kind of configuration container or parameter this is
                 holder = stack[-1] if stack else None
-                if holder is not None and holder.rec is not None and holder is own:
+                if holder is not None and holder.ecuc and holder.rec is None:
+                    make_param(holder, text, f.dest or "")
+                elif holder is not None and holder.rec is not None and holder is own:
                     own.rec.props["def"] = text.rsplit("/", 1)[-1]
+                    own.rec.props["def_path"] = text
                 elif holder is not None:
                     holder.vals["DEFINITION-REF"] = text.rsplit("/", 1)[-1]
                 return
             own.refs.setdefault(tag, text)
+            record(own, f, text + (f"  ({f.dest})" if f.dest else ""))
+            if own.ecuc:  # a reference value: what it points at is the parameter's value
+                own.rec.props["value"] = text
+                own.rec.signature = f"{own.name} -> {text}"
             between = {x.tag for x in stack[stack.index(own) + 1 :]}
             if tag == "PROVIDED-INTERFACE-TREF":
                 types = [E.PROVIDES]
@@ -247,26 +312,29 @@ def extract(ctx: FileCtx) -> Extraction:
                 types = [E.READS]
             else:
                 types = [E.REFERENCES]
+            via = own.name if own.ecuc else tag
             for t in types:
-                add_ref(own.uid, "AR_REF", text, line, {"as": t, "dest": f.dest or "", "via": tag})
+                add_ref(own.uid, "AR_REF", text, line, {"as": t, "dest": f.dest or "", "via": via})
             return
         if f.text is not None and text and stack:  # a leaf: one property of the element around it
             holder = stack[-1]
             if tag in ("L-1", "L-2", "L-4", "L-5", "L-10"):  # <DESC><L-2>..</L-2></DESC>, <LONG-NAME><L-4>..
                 if own is not None and len(stack) >= 2 and stack[-2] is own:
                     own.vals.setdefault("DESC" if holder.tag == "DESC" else holder.tag, text)
-            elif len(holder.vals) < 60:
+            else:
                 holder.vals.setdefault(tag, text[:300])
+            if own is not None:
+                record(own, f, text)
+                if own.ecuc and tag == "VALUE" and holder is own:
+                    own.rec.props["value"] = text
+                    own.rec.signature = f"{own.name} = {text}"
+                    if own.rec.props.get("def_type") == "ECUC-FUNCTION-NAME-DEF" and re.fullmatch(r"[A-Za-z_]\w*", text):
+                        add_ref(own.uid, "AR_SYMBOL", "/" + text, line, {"as": E.REFERENCES})  # a callback in C
         if tag in _PAIRS and own is not None:
             a_tag, b_tag, etype = _PAIRS[tag]
             a, b = f.refs.get(a_tag), f.refs.get(b_tag)
             if a and b:
                 add_ref(own.uid, "AR_CONNECT", a, line, {"to": b, "as": etype})
-            return
-        if own is not None and f is not own and tag.startswith("ECUC-") and tag.endswith("-PARAM-VALUE"):
-            d, v = f.vals.get("DEFINITION-REF"), f.vals.get("VALUE")
-            if d and v is not None and len(own.params) < 200:
-                own.params.append(f"{d} = {v}")
             return
         if f.rec is None:
             if f.inline and stack:  # hand what an inline element collected to the element it details
@@ -278,20 +346,31 @@ def extract(ctx: FileCtx) -> Extraction:
         # ---- an addressable element is complete
         rec = f.rec
         rec.end = parser.CurrentLineNumber
-        for key in ("CATEGORY", "SYMBOL", "PERIOD"):
-            if key in f.vals:
-                rec.props[key.lower()] = f.vals[key][:200]
+        if f.ecuc:  # a parameter value: one line in its container's list, and a node of its own
+            rec.body = clip("\n".join([rec.signature or f.name or ""] + f.lines), MAX_BODY)
+            up = owner()
+            if up is not None:
+                up.lines.append(rec.signature or f.name or "?")
+                key = f.name or "?"
+                val = rec.props.get("value")
+                if val is not None:
+                    if key in up.flat and up.flat[key] != val:
+                        cur = up.flat[key]
+                        up.flat[key] = (cur if isinstance(cur, list) else [cur]) + [val]
+                    elif len(up.flat) < MAX_FLAT:
+                        up.flat[key] = val
+            return
+        for key, val in f.flat.items():  # every leaf property, queryable as e.period, e.category, e.ComBitSize
+            if key not in rec.props:
+                rec.props[key] = val
         doc = f.vals.get("DESC") or f.vals.get("LONG-NAME")
         if doc:
             rec.doc = clip(doc, 2000)
         lines = [f"{f.tag} {f.path}"]
-        lines += [f"{k.lower()}: {v[:200]}" for k, v in f.vals.items()
-                  if k not in ("DESC", "LONG-NAME", "DEFINITION-REF", "SHORT-NAME")]
         if rec.props.get("def"):
-            lines.append(f"definition: {rec.props['def']}")
-        lines += [f"{k.lower()}: {v}" for k, v in list(f.refs.items())[:30]]
-        lines += f.params
-        rec.body = clip("\n".join(lines), 4000)
+            lines.append(f"definition: {rec.props.get('def_path') or rec.props['def']}")
+        lines += f.lines
+        rec.body = clip("\n".join(lines), MAX_BODY)
         if f.tag == "RUNNABLE-ENTITY":
             sym = f.vals.get("SYMBOL") or f.name
             rec.props["symbol"] = sym

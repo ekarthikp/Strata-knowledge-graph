@@ -44,11 +44,15 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--no-gitignore", action="store_true", help="index files even if git ignores them")
     a.add_argument("--no-samples", action="store_true", help="never store example values from data files")
     a.add_argument("--no-vectors", action="store_true", help="skip the embedding pass")
-    a.add_argument("--embedder", help="hash (default), st:<sentence-transformers model>, or module:function")
+    a.add_argument("--embedder", help="vectors for semantic search: st:<sentence-transformers model>, module:function, or hash "
+                                         "(lexical; none by default, as BM25 does as well)")
     a.add_argument("--sql-dialect", help="sqlglot dialect for .sql files (postgres, bigquery, snowflake, ...)")
     a.add_argument("--scip", help="SCIP index for this source: compiler-grade resolution (index.scip in the "
                                   "source root is detected automatically)")
     a.add_argument("-q", "--quiet", action="store_true")
+    a.add_argument("--max-degraded", type=float, default=0.05, metavar="FRACTION",
+                   help="exit with status 3 when more than this share of parsed files was indexed with a weaker "
+                        "fallback grammar (default 0.05)")
 
     sub.add_parser("refresh", help="incrementally re-index all local sources")
     sub.add_parser("status", help="node / edge counts")
@@ -61,9 +65,10 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("-n", "--limit", type=int, default=10)
     a.add_argument("--path-prefix")
 
-    a = sub.add_parser("show", help="details and source of one node")
+    a = sub.add_parser("show", help="details and source of one node (an AUTOSAR element: every property, in full)")
     a.add_argument("ref")
     a.add_argument("--no-code", action="store_true")
+    a.add_argument("--json", action="store_true", help="the JSON record, also for AUTOSAR elements")
 
     for name, hlp in (("neighbors", "direct relationships of a node"), ("traverse", "multi-hop closure from a node")):
         a = sub.add_parser(name, help=hlp)
@@ -103,23 +108,39 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--no-tests", action="store_true")
     a.add_argument("--json", action="store_true")
 
+    a = sub.add_parser("values", help="every value an AUTOSAR parameter or property takes across the ARXML model")
+    a.add_argument("name", help="parameter or property name, e.g. ComBitSize, ComTransferProperty, PERIOD")
+    a.add_argument("--value", help="only elements where it has this value")
+    a.add_argument("--under", help="only under an AUTOSAR path (/Com/Com/ComConfig_0), a file or folder (com/performance/com.arxml), or both (file.arxml:/Com/Com)")
+    a.add_argument("--limit", type=int, default=400)
+    a.add_argument("--json", action="store_true")
+
     a = sub.add_parser("connections", help="how a file is connected to other files - or how two files are connected")
     a.add_argument("file")
     a.add_argument("other", nargs="?", help="a second file: show the links between the two, or the chain that joins them")
     a.add_argument("--limit", type=int, default=12, help="evidence lines per connected file")
     a.add_argument("--json", action="store_true")
 
-    a = sub.add_parser("path", help="how two nodes are connected")
+    a = sub.add_parser("path", help="the call chain from one function to another (or any connection, with --all-edges)")
     a.add_argument("a")
     a.add_argument("b")
     a.add_argument("--depth", type=int, default=6)
     a.add_argument("-k", type=int, default=3)
-    a.add_argument("-t", "--type", action="append")
+    a.add_argument("-t", "--type", action="append", help="search these edge types instead of calls")
+    a.add_argument("--all-edges", action="store_true", help="any relationship: imports, containment, docs, data")
 
-    a = sub.add_parser("impact", help="blast radius of changing a node")
+    a = sub.add_parser("impact", help="blast radius of changing a node (a short summary; --full for every item)")
     a.add_argument("ref")
     a.add_argument("--depth", type=int, default=3)
     a.add_argument("--min-conf", type=float, default=0.5)
+    a.add_argument("--top", type=int, default=10, help="items shown per section in the summary")
+    a.add_argument("--full", action="store_true", help="every item of every section, as JSON (the long form)")
+    a.add_argument("--json", action="store_true", help="same as --full")
+
+    a = sub.add_parser("tests", help="the test files to run after changing something, nearest first (one per line)")
+    a.add_argument("ref", nargs="+", help="one or more functions, classes or files")
+    a.add_argument("--min-conf", type=float, default=0.5)
+    a.add_argument("--json", action="store_true")
 
     a = sub.add_parser("context", help="token-budgeted context for a task")
     a.add_argument("task")
@@ -187,10 +208,23 @@ def main(argv: list[str] | None = None) -> int:
                             exclude=args.exclude, gitignore=not args.no_gitignore,
                             **({"scip": args.scip} if args.scip else {}))  # fmt: skip
             st = kg.stats()
+            worst = 0.0
             for r in reps:
+                deg = r.get("degraded", 0)
                 print(f"{r['source']}: {r['indexed']} indexed, {r['unchanged']} unchanged, {r['removed']} removed, "
-                      f"{r['errors']} with errors" + (f", {r['history']} commits" if r.get("history") else ""))  # fmt: skip
+                      f"{r['errors']} with errors, {deg} on a fallback grammar"
+                      + (f", {r['history']} commits" if r.get("history") else ""))  # fmt: skip
+                if deg:
+                    by = ", ".join(f"{n} {lang}" for lang, n in sorted(r.get("degraded_by", {}).items()))
+                    print(f"WARNING: {deg} files ({by}) were indexed with a weaker fallback because the installed "
+                          f"grammar pack is too old for Strata's queries; their edges are incomplete. "
+                          f"Upgrade: pip install -U 'tree-sitter-language-pack>=1.23.1'", file=sys.stderr)
+                    worst = max(worst, deg / max(r["indexed"], 1))
             print(f"graph: {st['nodes']:,} nodes, {st['edges']:,} edges  ({time.time() - t0:.1f}s)  -> {db}")
+            if worst > args.max_degraded:
+                print(f"error: {worst:.0%} of the files parsed in this run used a fallback grammar "
+                      f"(limit {args.max_degraded:.0%}, set with --max-degraded)", file=sys.stderr)
+                return 3
         elif args.cmd == "refresh":
             _print([{k: v for k, v in r.items() if k != "finalize"} for r in kg.refresh()])
         elif args.cmd == "status":
@@ -205,7 +239,11 @@ def main(argv: list[str] | None = None) -> int:
                 if h.get("snippet"):
                     print(f"         {h['snippet'][:150]}")
         elif args.cmd == "show":
-            _print(kg.node(args.ref, code=not args.no_code))
+            n = kg.resolve(args.ref)
+            if n.lang == "arxml" and not getattr(args, "json", False):
+                print(structure.render_ar(kg, n))
+            else:
+                _print(kg.node(args.ref, code=not args.no_code))
         elif args.cmd == "neighbors":
             res = kg.neighbors(args.ref, args.type, args.dir, args.limit, args.min_conf)
             _print(res) if args.json else print(structure.render_neighbors(res, kg))
@@ -232,6 +270,9 @@ def main(argv: list[str] | None = None) -> int:
                     f.write(render_map(data))
                 print(f"{args.out}: {len(data['steps'])} steps to start with, {len(data['areas'])} areas, "
                       f"{len(data['findings'])} findings. Open it in a browser.")
+        elif args.cmd == "values":
+            res = structure.ar_values(kg, args.name, args.value, args.under, args.limit)
+            _print(res) if args.json else print(structure.render_ar_values(res))
         elif args.cmd == "connections":
             res = kg.connections(args.file, args.other, limit=args.limit)
             _print(_plain(res)) if args.json else print(structure.render_connections(res))
@@ -239,9 +280,18 @@ def main(argv: list[str] | None = None) -> int:
             res = kg.table_users(args.table, tests=not args.no_tests)
             _print(_plain(res)) if args.json else print(structure.render_table_users(res))
         elif args.cmd == "path":
-            _print(kg.paths(args.a, args.b, args.type, args.depth, args.k))
+            _print(kg.paths(args.a, args.b, args.type, args.depth, args.k, all_edges=args.all_edges))
         elif args.cmd == "impact":
-            _print(kg.impact(args.ref, args.depth, args.min_conf))
+            if args.full or args.json:
+                _print(kg.impact(args.ref, args.depth, args.min_conf))
+            else:
+                print(structure.render_impact(kg.impact(args.ref, args.depth, args.min_conf, limit=100_000), top=args.top))
+        elif args.cmd == "tests":
+            d = structure.tests_for(kg, args.ref, args.min_conf)
+            if args.json:
+                _print(d)
+            else:
+                print(structure.render_tests(d))
         elif args.cmd == "context":
             print(kg.context(args.task, args.budget, args.seed, include_tests=args.tests)["text"])
         elif args.cmd == "locate":

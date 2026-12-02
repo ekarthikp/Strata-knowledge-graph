@@ -50,7 +50,7 @@ Rules:
 - **Run `strata refresh` after you edit files** and before you rely on the graph again. A stale graph gives confident wrong answers.
 - Indexing a dependency alongside the project turns calls into that library from external references into real edges. Offer this when the question crosses a library boundary.
 - **Exact edges:** if the repository has a SCIP index (`index.scip` at its root, or pass `--scip <file>`), Strata uses the compiler's resolution for every reference. Offer to generate one when precision matters, for example `npx @sourcegraph/scip-typescript index` or `npx @sourcegraph/scip-python index . --project-name <name>`.
-- Useful flags: `--no-history` (skip git mining), `--exclude 'vendor/*'`, `--no-gitignore` (include files git ignores, such as local data), `--no-samples` (store no example values from data files; use it when data may be sensitive), `--sql-dialect postgres`.
+- Useful flags: `--max-degraded 0.05` (exit 3 when more files than that fell back to a weaker parser; the count is in `strata status`), `--no-history` (skip git mining), `--exclude 'vendor/*'`, `--no-gitignore` (include files git ignores, such as local data), `--no-samples` (store no example values from data files; use it when data may be sensitive), `--sql-dialect postgres`.
 - Database URLs may contain a password. Never echo one back to the user; Strata masks it in the graph.
 - Report indexing errors to the user briefly. One file failing does not stop the run.
 
@@ -74,8 +74,9 @@ Follow this order. Stop as soon as you have what the task needs.
 | How files are connected | `strata connections <file>` / `strata connections <file> <other>` | one file: the files it uses and the files that use it, with the line behind each link (calls, includes, a header declaring a function, shared tables, AUTOSAR ports). Two files: the links in both directions, or the shortest chain of files that joins them, and what both depend on |
 | Other relations | `strata neighbors <ref> -t INHERITS --dir in` | any edge type, one line per neighbour; `--json` for the full records |
 | Multi-hop | `strata traverse <ref> -t CALLS --depth 4 --dir out` | closure by depth |
-| Connect | `strata path <a> <b>` | how two things relate, across code, docs and data |
-| Before editing | `strata impact <ref> --depth 3` | dependents with the chain, tests to run, docs to review, files that change together |
+| Connect | `strata path <a> <b>` | between two functions: the call chains, each hop a call in the source, through overrides in both directions (`--all-edges` for any edge). Otherwise how two things relate, across code, docs and data |
+| Which tests to run | `strata tests <ref> [<ref> ...]` | every test file that reaches the code, nearest first, including through test helpers, fixtures and base classes. Use it instead of guessing from file names |
+| Before editing | `strata impact <ref> --depth 3` | a summary: counts, the nearest dependents with their chain, tests to run, docs to review, files that change together. `--full` lists everything, `--json` gives the records |
 | Anything else | `strata query '<cypher>'` | pattern queries, see below |
 
 A `<ref>` can be a uid (`shop:src/shop/api.py::OrderService.handle`), a qualified name (`shop.api.OrderService.handle`), a dotted suffix (`OrderService.handle`), a bare name, a file path, or `src/shop/api.py:OrderService.handle`. A miss answers with "did you mean" candidates. If a bare name is ambiguous, the result lists `other_matches`; pick the right one and use its uid.
@@ -172,7 +173,7 @@ strata mcp-config                      # prints the JSON entry with the absolute
 claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 ```
 
-The server exposes the same operations as tools: `kg_overview`, `kg_architecture`, `kg_schema`, `kg_search`, `kg_locate`, `kg_node`, `kg_callers`, `kg_refs`, `kg_where`, `kg_table_users`, `kg_connections`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
+The server exposes the same operations as tools: `kg_overview`, `kg_architecture`, `kg_schema`, `kg_search`, `kg_locate`, `kg_node`, `kg_callers`, `kg_refs`, `kg_where`, `kg_table_users`, `kg_connections`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_tests`, `kg_values`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
 
 ## 7. Other operations
 
@@ -204,11 +205,14 @@ kg.query('MATCH (c:class)-[:INHERITS*1..6]->(b {name:"Field"}) RETURN count(DIST
 - C and C++ are read without a preprocessor: a function defined once per `#if` branch gets an edge to every branch, `#define a b` aliases and calls inside macro bodies are followed, names built by token pasting are not. `DECLARES` links a header to the definitions it declares.
 - A `.h` file is treated as C++ when its content is C++.
 - AUTOSAR ARXML elements are addressed by path: `strata show /Components/SpeedSensor/SpeedOut`. Useful edges: port `PROVIDES` / `REQUIRES` interface, port `CONNECTS` port, event `CALLS` runnable, runnable `READS` / `WRITES` data element, runnable `CALLS` the C function named by its SYMBOL, C function `READS` / `WRITES` / `CALLS` through `Rte_` APIs. `strata callers <C function>` therefore shows the runnable that triggers it, and `strata traverse <event> --depth 3` walks from a timing event into the C code.
-- An element split over several ARXML files is several nodes tied with `SAME_AS`; a reference to a file that is not indexed ends at an external node that keeps the path.
+- `strata show <ARXML path>` prints every parameter value and reference of an element, what refers to it, the C code it names, and its sub-containers (with their values when there are few). When the same path is defined in several files it says so; pick one with `strata show 'file.arxml:/path'`.
+- `strata values <Param> [--value V] [--under X]` lists every value a parameter or property takes, grouped by value, with the owning container and `file:line`. `X` is an ARXML path, a file or folder, or `file.arxml:/path`. Use it for "which signals have ComBitSize 1" instead of grepping.
+- `strata callers <C function>` on a configured callback lists the ARXML parameters that name it (`/Com/.../SIGNAL_D/ComNotification`) and tells prototypes from calls.
+- An element split over several ARXML files of one folder is several nodes tied with `SAME_AS`; a reference to a file that is not indexed ends at an external node that keeps the path.
 
 ## Known limits
 
 - One changed file triggers a full re-resolution pass: about 5 seconds on a repository the size of Django. Fine per commit, slow per keystroke.
-- The default vector search is lexical, not semantic. For meaning-based recall the user must index with `--embedder st:<sentence-transformers model>`.
+- Search is symbol lookup plus BM25; there are no vectors unless the graph was indexed with `--embedder st:<sentence-transformers model>` (for meaning-based recall).
 - Scanned PDFs are flagged `no_text_layer` and not read. Images, audio and video are not ingested.
 - Storage is a single SQLite file with an in-memory graph. It has been exercised to roughly 90k nodes and 330k edges.

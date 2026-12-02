@@ -1,0 +1,91 @@
+{
+ "models": {
+  "sonnet": "claude-sonnet-5-5",
+  "opus": "claude-opus-5-5"
+ },
+ "repeat": 1,
+ "arm_order": {
+  "sonnet-H01": [
+   "A",
+   "B"
+  ],
+  "sonnet-H02": [
+   "A",
+   "B"
+  ],
+  "sonnet-H03": [
+   "A",
+   "B"
+  ],
+  "sonnet-H04": [
+   "A",
+   "B"
+  ],
+  "sonnet-H05": [
+   "B",
+   "A"
+  ],
+  "sonnet-H06": [
+   "B",
+   "A"
+  ],
+  "sonnet-H07": [
+   "A",
+   "B"
+  ],
+  "sonnet-H08": [
+   "A",
+   "B"
+  ],
+  "sonnet-H09": [
+   "B",
+   "A"
+  ],
+  "sonnet-H10": [
+   "B",
+   "A"
+  ],
+  "opus-H01": [
+   "A",
+   "B"
+  ],
+  "opus-H02": [
+   "B",
+   "A"
+  ],
+  "opus-H03": [
+   "A",
+   "B"
+  ],
+  "opus-H04": [
+   "A",
+   "B"
+  ],
+  "opus-H05": [
+   "B",
+   "A"
+  ],
+  "opus-H06": [
+   "B",
+   "A"
+  ],
+  "opus-H07": [
+   "B",
+   "A"
+  ],
+  "opus-H08": [
+   "B",
+   "A"
+  ],
+  "opus-H09": [
+   "B",
+   "A"
+  ],
+  "opus-H10": [
+   "A",
+   "B"
+  ]
+ },
+ "batching": "each phase runs one arm only; phase 1 = first arm of every question, phase 2 = second arm",
+ "limits": "per question wall clock as config.json; 600,000 characters of tool output per run; 20,000 per command"
+}

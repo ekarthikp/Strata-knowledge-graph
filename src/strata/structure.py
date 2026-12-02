@@ -13,6 +13,7 @@ files for the same name, and anything the graph does not account for is listed.
 from __future__ import annotations
 
 import bisect
+import json
 import os
 import re
 from collections import Counter, defaultdict
@@ -41,6 +42,19 @@ def is_test(n: Node) -> bool:
     return bool(n.props.get("is_test") or n.props.get("in_test_file")) or bool(
         n.path and re.search(r"(^|/)(tests?|spec|__tests__)/|(^|/)(test_[^/]+|[^/]+_test)\.\w+$", n.path))
 
+
+# a line that starts with a return type and then the name and `(`: `void f(void)`, `static int *f(int a);`
+_C_DECL = re.compile(r"^\s*(?P<lead>(?:[A-Za-z_]\w*(?:\s*<[^<>;()]*>)?[\s*&]+)+)(?P<name>[A-Za-z_]\w*)\s*\(")
+_NOT_TYPE = frozenset({"return", "else", "case", "goto", "sizeof", "new", "delete", "throw", "await", "yield", "typeof",
+                       "print", "not", "and", "or", "in", "is", "if", "while", "for", "do", "assert", "raise", "echo"})
+
+
+_CFAM_EXT = (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".java", ".cs", ".kt", ".scala", ".m", ".mm")
+
+
+def _cfam(path: str) -> bool:
+    """C-family source, where `type name(` starts a definition or prototype."""
+    return (path or "").lower().endswith(_CFAM_EXT)
 
 class Structure:
     def __init__(self, kg: "Strata"):
@@ -155,13 +169,17 @@ class Structure:
         return hits, complete
 
     @staticmethod
-    def classify(name: str, text: str) -> str:
+    def classify(name: str, text: str, cfam: bool = False) -> str:
         """What one line does with the name: definition, call, import, mention (used as a value), or one of
         the look-alikes that are not the symbol at all - keyword (``name=``), attribute (``x.name``), string."""
         if _COMMENT.match(text):
             return "comment"
         if re.search(r"\b(def|fn|func|function|class|struct|trait|interface)\s+" + re.escape(name) + r"\b", text):
             return "definition"
+        m = _C_DECL.match(text) if cfam else None
+        if m and m.group("name") == name and m.group("lead").split()[0] not in _NOT_TYPE:
+            # `void name(...)` / `static int *name(void);`: a C-family definition or prototype, not a call
+            return "declaration" if text.rstrip().endswith(";") else "definition"
         best = None
         rank = {"call": 0, "mention": 1, "import": 2, "keyword": 3, "attribute": 3, "string": 4}
         is_import = bool(_IMPORT.search(text)) or bool(re.fullmatch(r"[\w\s,()\\]+", text) and ("," in text or text.endswith(")")))
@@ -219,6 +237,24 @@ class Structure:
                     nxt[src] = n
                 seen.add(src)
             frontier = nxt
+        # Dispatch: a call bound to a method this one overrides can run this one (`self.send()` written in a
+        # mixin reaches `Session.send`), and a call bound to an override of this method runs in place of it.
+        if target.kind == K.METHOD:
+            direct = {it["id"] for it in items if it["depth"] == 1}
+            for rel_id, route in self._override_family(target.id):
+                rel = kg.store.nodes({rel_id}).get(rel_id)
+                if rel is None:
+                    continue
+                for src, conf, line in self.db.execute(
+                        "SELECT src, max(confidence), min(line) FROM edges WHERE dst=? AND type='CALLS' AND confidence>=? "
+                        "GROUP BY src", (rel_id, min_conf)).fetchall():  # fmt: skip
+                    n = kg.store.nodes({src}).get(src)
+                    if n is None or src in direct or src == target.id or (not tests and is_test(n)):
+                        continue
+                    direct.add(src)
+                    items.append({"id": src, "path": n.path, "line": line or n.start_line, "symbol": qual(n), "kind": n.kind,
+                                  "confidence": round(conf, 2), "depth": 1, "via": None, "test": is_test(n),
+                                  "route": f"{route} {qual(rel)}"})  # fmt: skip
         out: dict[str, Any] = {"target": target, "callers": items, "depth": depth}
         if isinstance(ref, str):
             out["same_name"] = [x for x in kg._alternatives(ref, target) if "::" in x][:4]
@@ -246,6 +282,20 @@ class Structure:
                     deep.append({"symbol": it["symbol"], "path": it["path"], "call_sites": c["call_sites"], "unbound": c["unbound"],
                                  "elsewhere": c["elsewhere"]})  # fmt: skip
                 out["check_depth2"] = deep
+        return out
+
+    def _override_family(self, mid: int, limit: int = 12) -> list[tuple[int, str]]:
+        """Methods this one overrides ("via base"), and methods that override it ("via override"), transitively."""
+        out: list[tuple[int, str]] = []
+        for col, other, route in (("src", "dst", "via base"), ("dst", "src", "via override")):
+            seen, todo = {mid}, [mid]
+            while todo and len(out) < limit:
+                cur = todo.pop()
+                for (nxt,) in self.db.execute(f"SELECT {other} FROM edges WHERE type='OVERRIDES' AND {col}=?", (cur,)):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        todo.append(nxt)
+                        out.append((nxt, route))
         return out
 
     def _shadows(self, enc: int, name: str) -> bool:
@@ -292,8 +342,11 @@ class Structure:
         elsewhere: Counter = Counter()
         counts: Counter = Counter()
         listed: list[dict] = []
+        configured: list[dict] = []
         for sid, path, line, text, where in sorted(set(hits), key=lambda h: (h[1], h[2])):
-            kind = self.classify(name, text) if where == "code" else where
+            kind = self.classify(name, text, _cfam(path)) if where == "code" else where
+            if path.endswith(".arxml") and kind not in ("comment",):
+                kind = "config"  # an AUTOSAR configuration naming the function (a callback): see `configured` above
             if kind == "definition":
                 counts["definition"] += 1
                 continue
@@ -304,6 +357,13 @@ class Structure:
                 continue
             if kind == "mention" and enc is not None and enc != target.id and self._shadows(enc, name):
                 kind = "local"  # a parameter or local variable of that function happens to share the name
+            if kind == "config":
+                counts["config"] += 1
+                row = self.db.execute("SELECT props FROM nodes WHERE path=? AND lang='arxml' AND start_line<=? AND end_line>=? "
+                                      "ORDER BY start_line DESC, end_line LIMIT 1", (path, line, line)).fetchone()  # fmt: skip
+                owner = json.loads(row[0] or "{}").get("ar_path", "") if row else ""
+                configured.append({"path": path, "line": line, "text": owner or text.strip()[:96]})
+                continue
             if kind != "call":
                 counts[kind] += 1
                 if kind == "mention":  # the name used as a value: where an indirect call would start
@@ -328,7 +388,7 @@ class Structure:
             else:
                 unbound.append({"path": path, "line": line, "symbol": qual(en) if en else "<module>", "text": text[:110]})
         return {"call_sites": call_sites, "unbound": unbound, "elsewhere": dict(elsewhere), "counts": dict(counts),
-                "mentions": listed, "aliases": aliases, "lines": {k: sorted(set(v)) for k, v in lines_by_caller.items()},
+                "mentions": listed, "configured": configured, "aliases": aliases, "lines": {k: sorted(set(v)) for k, v in lines_by_caller.items()},
                 "scanned_all_files": complete}  # fmt: skip
 
     # ------------------------------------------------------------------- refs
@@ -338,7 +398,9 @@ class Structure:
         defs = {r[0]: r[1] for r in self.db.execute("SELECT id, coalesce(qname, name) FROM nodes WHERE name=?", (name,))}
         rows = []
         for sid, path, line, text, where in hits[:limit]:
-            kind = self.classify(name, text) if where == "code" else where
+            kind = self.classify(name, text, _cfam(path)) if where == "code" else where
+            if path.endswith(".arxml") and kind not in ("comment",):
+                kind = "config"  # an AUTOSAR configuration naming the function (a callback): see `configured` above
             enc = self.enclosing(sid, path, line)
             en = self.kg.store.node(enc) if enc is not None else None
             bound = None
@@ -440,6 +502,14 @@ def _check_block(name: str, c: dict, what: str = "the direct callers above") -> 
         out += [f"    {m['path']}:{m['line']}  {m['symbol']}  | {m['text']}" for m in c["mentions"][:12]]
         if n > 12:
             out.append(f"    ... {n - 12} more (strata refs {name})")
+    if c.get("configured"):
+        n = len(c["configured"])
+        out.append(f"  {n} line{'s' if n != 1 else ''} of AUTOSAR configuration naming it (a configured callback or symbol):")
+        out += [f"    {m['path']}:{m['line']}  | {m['text']}" for m in c["configured"][:12]]
+        if n > 12:
+            out.append(f"    ... {n - 12} more (strata refs {name})")
+    if k.get("declaration"):
+        out.append(f"  {k['declaration']} declaration line{'s' if k['declaration'] != 1 else ''} (prototypes, `... {name}(...);`)")
     if k.get("recursive"):
         out.append(f"  {k['recursive']} recursive call{'s' if k['recursive'] != 1 else ''} inside `{name}` itself")
     look = [f"{k[x]} {label}" for x, label in (("local", "as a parameter or local variable of that name"),
@@ -459,11 +529,17 @@ def render_callers(d: dict) -> str:
     t: Node = d["target"]
     first = [it for it in d["callers"] if it["depth"] == 1]
     ntest = sum(1 for it in first if it["test"])
-    out = [f"{len(first)} direct caller{'s' if len(first) != 1 else ''} of {_head(t)}" + (f" - {ntest} in tests" if ntest else "")]
+    plain = [it for it in first if not it.get("route")]
+    routed = [it for it in first if it.get("route")]
+    out = [f"{len(plain)} direct caller{'s' if len(plain) != 1 else ''} of {_head(t)}" + (f" - {ntest} in tests" if ntest else "")]
     if d.get("same_name"):
         out.insert(0, "note: other definitions match that name too (" + ", ".join(u.split(":", 1)[1].replace("::", ":") for u in d["same_name"])
                    + ") - this answer is for the first; give path/file.py:name to choose.")  # fmt: skip
-    out += [_line(it) for it in first]
+    out += [_line(it) for it in plain]
+    if routed:
+        out.append(f"{len(routed)} more call it through the class hierarchy (the call is written against a method it "
+                   f"overrides, which runs this one for objects of its class; or against an override of it):")  # fmt: skip
+        out += [_line(it) + f"  ({it['route']})" for it in routed]
     for depth in sorted({it["depth"] for it in d["callers"]} - {1}):
         level = [it for it in d["callers"] if it["depth"] == depth]
         out.append(f"{len(level)} more at {depth} hops (callers of the above)")
@@ -762,3 +838,288 @@ def _render_between(res: dict) -> str:
         for s in res["shared"]:
             lines.append(f"  {s['file']}  ({s['a_links']} links from the first, {s['b_links']} from the second)")
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ impact
+def _short(uid_or_qname: str) -> str:
+    """`proj:src/a/b.py::Cls.meth` -> `Cls.meth`; `pkg.mod.Cls.meth` -> `Cls.meth`; `pkg.mod.func` -> `func`."""
+    if "::" in uid_or_qname:
+        return uid_or_qname.split("::", 1)[1]
+    if ":" in uid_or_qname and "/" in uid_or_qname or uid_or_qname.endswith((".py", ".js", ".ts", ".java", ".c", ".h")):
+        return "(the whole file)"
+    parts = uid_or_qname.split(".")
+    if len(parts) >= 2 and parts[-2][:1].isupper():
+        return ".".join(parts[-2:])
+    return parts[-1]
+
+
+def _chain(because: str | None) -> str:
+    if not because:
+        return ""
+    names = re.split(r"\s*(?:-\[\w+\]->|<-\[\w+\]-)\s*", because)
+    return " -> ".join(_short(n) for n in names if n)
+
+
+def render_impact(d: dict, top: int = 10) -> str:
+    """The impact result as a short summary: counts per section, the nearest items of each, short paths."""
+    t, s = d["target"], d["summary"]
+    out = [f"impact of {t['qname'] or t['name']}  ({t['kind']}, {t['loc']})",
+           f"{s['direct']} direct and {s['transitive']} transitive dependents, {s['tests']} tests, {s['files']} files, "
+           f"{s['docs']} docs, {len(d.get('historically_coupled_files', []))} files that change with it "
+           f"(depth {s['max_depth']}, confidence >= {s['min_confidence']})"]
+
+    def items(title: str, rows: list, fmt, total: int | None = None) -> None:
+        total = len(rows) if total is None else total
+        if not total:
+            return
+        out.append(f"{title} ({total}{f', nearest {top}' if total > top else ''}):")
+        out.extend("  " + fmt(r) for r in rows[:top])
+
+    def dep(r: dict) -> str:
+        loc = r["loc"].rsplit("-", 1)[0] if r.get("loc") else ""
+        via = _chain(r.get("because")) if r.get("depth", 1) > 1 else ""
+        low = f"  (confidence {r['confidence']})" if r.get("confidence", 1) < 0.7 else ""
+        return f"{loc}  {_short(r['uid'])}" + (f"   via {via}" if via else "") + low
+
+    items("direct dependents", d.get("direct_dependents", []), dep)
+    items("transitive dependents", d.get("transitive_dependents", []), dep)
+    tests = d.get("tests_to_run", [])
+    if s["tests"]:
+        by_file: dict[str, int] = defaultdict(int)
+        for r in tests:
+            by_file[(r.get("loc") or "?").split(":", 1)[0]] += 1
+        files = ", ".join(f"{f} ({n})" for f, n in sorted(by_file.items(), key=lambda kv: -kv[1])[:6])
+        nf = s.get("test_files", len(by_file))
+        out.append(f"tests to run ({s['tests']} in {nf} file{'s' if nf != 1 else ''}) - by file: {files}"
+                   + (" ..." if len(by_file) > 6 else ""))
+        if s.get("tests_found_past_depth"):
+            out.append(f"  ({s['tests_found_past_depth']} of them reach it in more than {s.get('max_depth')} calls, through"
+                       " test helpers, fixtures or base classes; every test file: --full)")
+        out.extend("  " + dep(r) for r in tests[:top])
+        tf = d.get("test_files") or []
+        if len(tf) > 1:
+            shown = tf if top >= 1000 else tf[:max(top, 15)]
+            out.append(f"test files ({len(tf)}), nearest first:")
+            out.extend(f"  {t['path']}  ({t['tests']} test{'s' if t['tests'] != 1 else ''}, {t['distance']} call"
+                       f"{'s' if t['distance'] != 1 else ''} away)" for t in shown)
+            if len(shown) < len(tf):
+                out.append(f"  ... {len(tf) - len(shown)} more (--full)")
+    items("files to check", d.get("files", []),
+          lambda r: f"{r['path']}  ({r['affected_symbols']} affected symbol{'s' if r['affected_symbols'] != 1 else ''})")
+    items("docs to review", d.get("docs_to_review", []), lambda r: f"{r['loc']}  {r['name'][:70]}")
+    items("files that often change together with it (no static link)", d.get("historically_coupled_files", []),
+          lambda r: f"{r.get('path', r)}" + (f"  ({r['co_changes']} commits)" if isinstance(r, dict) and r.get("co_changes") else ""))
+    hidden = sum(max(0, len(d.get(k, [])) - top) for k in ("direct_dependents", "transitive_dependents", "tests_to_run",
+                                                         "files", "docs_to_review", "historically_coupled_files"))
+    if hidden or s["tests"] > len(tests):
+        out.append("(the full lists: strata impact <ref> --full, or --json)")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------- AUTOSAR
+def _ar_label(n: Node) -> str:
+    return n.props.get("ar_path") or n.qname or n.name
+
+
+def render_ar(kg, ref, max_in: int = 60, max_children: int = 40) -> str:
+    """An ARXML element in full: every property and parameter value, what refers to it, what it contains,
+    and the code it is linked to."""
+    n = ref if isinstance(ref, Node) else kg.resolve(ref)
+    db = kg.store.db
+    sig, doc, body = kg.store.text(n.id)
+    p = n.props
+    kind = p.get("ar") or n.kind
+    head = f"{kind} {_ar_label(n)}" + (f"   ({p['def']})" if p.get("def") and not p.get("ecuc") else "")
+    out = [head, f"{n.path}:{n.start_line}-{n.end_line}"]
+    twins = [r[0] for r in db.execute("SELECT path FROM nodes WHERE qname=? AND lang='arxml' AND id!=? ORDER BY path",
+                                      (n.qname, n.id))]  # fmt: skip
+    if twins:
+        same_dir = [t for t in twins if t.rsplit("/", 1)[0] == (n.path or "").rsplit("/", 1)[0]]
+        out.append(f"note: the same path is also defined in {len(twins)} other file{'s' if len(twins) != 1 else ''} "
+                   f"({', '.join(twins[:6])}{' ...' if len(twins) > 6 else ''})"
+                   + ("; files in one folder are parts of one model" if same_dir else
+                      f"; to show one: strata show '{twins[0]}:{_ar_label(n)}'"))  # fmt: skip
+    if doc:
+        out.append(f"description: {doc}")
+    lines = (body or "").split("\n")
+    if lines and lines[0].startswith(kind):
+        lines = lines[1:]
+    if p.get("ecuc"):
+        out.append(f"value: {p.get('value', '(none)')}")
+        out.append(f"definition: {p.get('def')}" + (f"  ({p['def_type']})" if p.get("def_type") else ""))
+        lines = [x for x in lines[1:] if not x.startswith(("definition-ref:", "value:"))]
+    out += lines
+    rows = db.execute(
+        "SELECT e.type, s.id, e.line FROM edges e JOIN nodes s ON s.id=e.src WHERE e.dst=? AND e.type!='CONTAINS' "
+        "ORDER BY s.path, e.line", (n.id,)).fetchall()  # fmt: skip
+    if rows:
+        nodes = kg.store.nodes({r[1] for r in rows})
+        out.append(f"referred to by {len(rows)}:")
+        for etype, sid, line in rows[:max_in]:
+            s = nodes.get(sid)
+            if s is None:
+                continue
+            where = f"{s.path}:{line or s.start_line}"
+            what = _ar_label(s) if s.lang == "arxml" else qual(s)
+            out.append(f"  {where}  {what}  [{etype.lower()}]")
+        if len(rows) > max_in:
+            out.append(f"  ... {len(rows) - max_in} more (strata neighbors '{_ar_label(n)}' --dir in -n 500)")
+    code = db.execute(
+        "SELECT e.type, d.id FROM edges e JOIN nodes d ON d.id=e.dst WHERE e.src=? AND d.lang!='arxml' AND e.type!='CONTAINS'",
+        (n.id,)).fetchall()  # fmt: skip
+    if code:
+        cn = kg.store.nodes({r[1] for r in code})
+        out.append("linked code:")
+        out += [f"  {cn[d].path}:{cn[d].start_line}  {qual(cn[d])}  [{t.lower()}]" for t, d in code if d in cn]
+    kids = db.execute("SELECT d.id FROM edges e JOIN nodes d ON d.id=e.dst WHERE e.src=? AND e.type='CONTAINS'",
+                      (n.id,)).fetchall()  # fmt: skip
+    if kids:
+        kn = kg.store.nodes({r[0] for r in kids})
+        groups: dict[str, list[str]] = defaultdict(list)
+        for k in kn.values():
+            if k.props.get("ecuc"):
+                continue  # parameter values are listed above
+            groups[k.props.get("def") or k.props.get("ar") or k.kind].append(k.name)
+        if groups:
+            out.append("contains:")
+            for g, names in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+                shown = ", ".join(sorted(names)[:max_children])
+                out.append(f"  {len(names)} {g}: {shown}" + (" ..." if len(names) > max_children else ""))
+            out += _ar_nested(kg, n)
+    return "\n".join(out)
+
+
+def _ar_nested(kg, n, max_nodes: int = 12, max_lines: int = 80) -> list[str]:
+    """When an element holds only a few sub-containers (an OS alarm's action, a routing path's source and
+    destination), their values too, so one `show` answers the question without a second call per child."""
+    db = kg.store.db
+    found: list[tuple[int, int]] = []  # (id, depth)
+    todo = [(n.id, 0)]
+    while todo:
+        cur, depth = todo.pop()
+        for (kid,) in db.execute("SELECT e.dst FROM edges e JOIN nodes d ON d.id=e.dst WHERE e.src=? AND "
+                                 "e.type='CONTAINS' AND d.lang='arxml' AND d.kind!='field' ORDER BY d.start_line", (cur,)):
+            found.append((kid, depth + 1))
+            if len(found) > max_nodes:
+                return []
+            todo.append((kid, depth + 1))
+    if not found:
+        return []
+    nodes = kg.store.nodes({i for i, _ in found})
+    out = ["nested values:"]
+    base = n.qname or ""
+    for i, depth in sorted(found, key=lambda x: (nodes[x[0]].start_line or 0) if x[0] in nodes else 0):
+        k = nodes.get(i)
+        if k is None:
+            continue
+        rel = (k.qname or k.name)[len(base):].lstrip("/.") if (k.qname or "").startswith(base) else k.name
+        out.append(f"  {rel}  ({k.props.get('def') or k.props.get('ar') or k.kind})  line {k.start_line}")
+        body = kg.store.text(i)[2] or ""
+        for line in body.split("\n")[1:]:
+            if line and not line.startswith(("definition-ref:", "definition:")):
+                out.append("    " + line)
+        if len(out) > max_lines:
+            out.append("  ...")
+            break
+    return out
+
+
+def ar_values(kg, name: str, value: str | None = None, under: str | None = None, limit: int = 400) -> dict:
+    """Every value an AUTOSAR parameter or property takes, across all indexed ARXML: ECU configuration values
+    named ``name`` (ComBitSize), and leaf properties of that name on other elements (PERIOD, CATEGORY)."""
+    db = kg.store.db
+    # `under` is an ARXML path (/Com/Com), a file or folder of the repository (com/performance/com.arxml), or both
+    # (file.arxml:/Com/Com)
+    prefix = fprefix = None
+    if under:
+        u = under.strip()
+        if ".arxml:/" in u:
+            fpart, apart = u.split(".arxml:", 1)
+            fprefix, prefix = fpart + ".arxml", apart.rstrip("/") + "/"
+        elif u.startswith("/"):
+            prefix = u.rstrip("/") + "/"
+        else:
+            fprefix = u.rstrip("/")
+    found: list[tuple[str, str, str, int]] = []  # (value, owner path, file, line)
+    for nid, props_s, path, line in db.execute(
+            "SELECT id, props, path, start_line FROM nodes WHERE lang='arxml' AND kind='field' AND name=?", (name,)):
+        import json as _json
+
+        pr = _json.loads(props_s or "{}")
+        ap = pr.get("ar_path", "")
+        owner = ap.rsplit("/", 1)[0]
+        found.append((str(pr.get("value", "")), owner, path, line))
+    if not found:  # a property of other elements: `period`, `category`, `ComBitSize` on a container
+        key = name.lower().replace("-", "_")
+        import json as _json
+
+        for props_s, path, line in db.execute(
+                "SELECT props, path, start_line FROM nodes WHERE lang='arxml' AND kind!='field' AND (props LIKE ? OR props LIKE ?)",
+                (f'%"{key}"%', f'%"{name}"%')):  # fmt: skip
+            pr = _json.loads(props_s or "{}")
+            v = pr.get(key, pr.get(name))
+            if v is None:
+                continue
+            for one in (v if isinstance(v, list) else [v]):
+                found.append((str(one), pr.get("ar_path", ""), path, line))
+    if prefix:
+        found = [f for f in found if (f[1] + "/").startswith(prefix)]
+    if fprefix:
+        found = [f for f in found if f[2] == fprefix or f[2].startswith(fprefix + "/")]
+    total = len(found)
+    if value is not None:
+        found = [f for f in found if f[0] == value or f[0].lower() == value.lower()]
+    by: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
+    for v, owner, path, line in found:
+        by[v].append((owner, path, line))
+    return {"name": name, "total": total, "matching": len(found), "value": value, "under": under,
+            "files": len({f[2] for f in found}), "by_value": dict(sorted(by.items(), key=lambda kv: (-len(kv[1]), kv[0]))),
+            "limit": limit}
+
+
+def render_ar_values(d: dict) -> str:
+    if not d["total"]:
+        return f"no ARXML parameter or property named `{d['name']}`" + (f" under {d['under']}" if d["under"] else "")
+    head = f"`{d['name']}`: {d['total']} values" + (f" under {d['under']}" if d["under"] else "")
+    if d["value"] is not None:
+        head += f"; {d['matching']} equal {d['value']}"
+    out = [head + f", in {d['files']} file{'s' if d['files'] != 1 else ''}"]
+    left = d["limit"]
+    for v, rows in d["by_value"].items():
+        out.append(f"  {v if v != '' else '(empty)'}  ({len(rows)}):")
+        for owner, path, line in rows[:left]:
+            out.append(f"    {owner}   {path}:{line}")
+        left -= min(left, len(rows))
+        if left <= 0:
+            rest = sum(len(r) for r in d["by_value"].values()) - d["limit"]
+            if rest > 0:
+                out.append(f"  ... {rest} more (--limit to raise)")
+            break
+    return "\n".join(out)
+
+
+def tests_for(kg, refs: list[str], min_conf: float = 0.5) -> dict:
+    """The test files that exercise any of ``refs`` (functions, classes or files), nearest first, merged."""
+    files: dict[str, dict] = {}
+    targets = []
+    for ref in refs:
+        d = kg.impact(ref, 3, min_conf, limit=100_000)
+        targets.append(d["target"])
+        for t in d.get("test_files", []):
+            e = files.setdefault(t["path"], {"path": t["path"], "tests": 0, "distance": t["distance"], "reaches": []})
+            e["tests"] += t["tests"]
+            e["distance"] = min(e["distance"], t["distance"])
+            e["reaches"].append(d["target"].get("qname") or d["target"].get("name"))
+    return {"targets": targets, "test_files": sorted(files.values(), key=lambda e: (e["distance"], e["path"]))}
+
+
+def render_tests(d: dict) -> str:
+    names = ", ".join((t.get("qname") or t.get("name") or "?") for t in d["targets"])
+    tf = d["test_files"]
+    if not tf:
+        return (f"no test reaches {names} through calls the graph knows. Look for tests that build it by reflection or "
+                "configuration, or write one.")
+    out = [f"{len(tf)} test file{'s' if len(tf) != 1 else ''} exercise {names}  (nearest first; distance = calls between "
+           "the test and the code):"]
+    out += [f"{t['path']}  ({t['tests']} test{'s' if t['tests'] != 1 else ''}, {t['distance']})" for t in tf]
+    return "\n".join(out)

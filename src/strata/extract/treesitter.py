@@ -18,13 +18,14 @@ from __future__ import annotations
 import bisect
 import json
 import re
+import logging
 from functools import lru_cache
 from typing import Any
 
 from ..model import E, Extraction, K, RefRec
 from ..textutil import clip
 from .base import FileCtx, looks_like_sql
-from .typed import OWN_TAGS, _split_scope, autosar_mask, c_functions, c_type_name, java_generics, java_type_name, param_types, typed_calls, _params
+from .typed import OWN_TAGS, _split_scope, call_args, autosar_mask, c_functions, c_type_name, java_generics, java_type_name, param_type_args, param_types, typed_calls, _params
 
 EXT_LANG = {
     ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
@@ -39,6 +40,8 @@ EXT_LANG = {
     ".f90": "fortran", ".nim": "nim", ".cr": "crystal", ".elm": "elm", ".fs": "fsharp",
     ".proto": "proto", ".tf": "hcl", ".ps1": "powershell", ".graphql": "graphql", ".thrift": "thrift",
 }  # fmt: skip
+
+log = logging.getLogger(__name__)
 
 FAMILY = {"javascript": "js", "typescript": "js", "tsx": "js", "c": "c", "cpp": "c", "objc": "c",
           "java": "jvm", "kotlin": "jvm", "scala": "jvm", "groovy": "jvm"}  # fmt: skip
@@ -120,22 +123,32 @@ def _load(lang: str):
 
     language = pack.get_language(lang)
     parser = pack.get_parser(lang)
-    q = pack.get_tags_query(lang)
+    tags = getattr(pack, "get_tags_query", None)  # (absent from old packs: Strata's own queries still work)
+    try:
+        q = tags(lang) if tags else None
+    except Exception:
+        q = None
     if lang in ("typescript", "tsx") and (not q or "function_declaration" not in q):
         q = _TS_FALLBACK_TAGS  # older grammar packs ship only the TS-specific additions
     query = None
+    degraded = None
     own = _RUST_TAGS if lang == "rust" else OWN_TAGS.get(lang)
     if own:
         try:
-            return parser, ts.Query(language, own), ts
-        except Exception:
-            pass  # a grammar too old for this query: fall back to whatever the pack ships
+            return parser, ts.Query(language, own), ts, None
+        except Exception as exc:  # a grammar too old for this query: fall back to whatever the pack ships, loudly
+            degraded = (f"the installed {lang} grammar rejects Strata's query ({str(exc)[:120]}); "
+                        f"indexed with the grammar pack's own, weaker query. Upgrade tree-sitter-language-pack.")
+            log.warning("strata: %s", degraded)
     if q:
         try:
             query = ts.Query(language, q)
-        except Exception:
+        except Exception as exc:
             query = ts.Query(language, _TS_FALLBACK_TAGS) if lang in ("typescript", "tsx") else None
-    return parser, query, ts
+            degraded = degraded or f"the {lang} grammar pack's tags query does not compile ({str(exc)[:120]})"
+    if query is None:
+        degraded = degraded or f"no tags query for {lang}: only file nodes are indexed"
+    return parser, query, ts, degraded
 
 
 @lru_cache(maxsize=None)
@@ -580,12 +593,102 @@ def _takes(d: dict, call) -> bool:
     args = call.child_by_field_name("arguments")
     if not np or args is None:
         return True
-    n = len(args.named_children)
+    n = len(call_args(args))
     return np[0] <= n and (np[1] < 0 or n <= np[1])
 
 
-def extract(ctx: FileCtx) -> Extraction:
-    lang = EXT_LANG.get(ctx.ext, "")
+class _AnonSpan:
+    """The class body of `new T() { ... }`, standing in for a definition node."""
+
+    type = "class_body"
+
+    def __init__(self, body) -> None:
+        self.start_byte, self.end_byte = body.start_byte, body.end_byte
+        self.start_point, self.end_point = body.start_point, body.end_point
+        self.parent, self.prev_sibling, self.children = body.parent, None, []
+
+    def child_by_field_name(self, name: str):
+        return None
+
+
+_JAVA_NAMED = ("class_declaration", "interface_declaration", "enum_declaration", "record_declaration")
+
+
+def _java_anonymous(root, data: bytes):
+    """(span, definition, supertype name node, body) for each anonymous class, named Outer$N like javac:
+    numbered per enclosing class in source order, nested ones under their own anonymous class (Outer$1$1)."""
+    out = []
+    counters: dict[int, int] = {}
+    names: dict[int, str] = {}  # enclosing class (by start byte) -> binary name
+
+    def binary_name(n) -> str | None:
+        parts, p = [], n
+        while p is not None:
+            if p.type in _JAVA_NAMED:
+                nm = p.child_by_field_name("name")
+                label = data[nm.start_byte : nm.end_byte].decode("utf-8", "replace") if nm is not None else "?"
+                up = p.parent
+                if up is not None and up.type not in ("class_body", "program", "interface_body", "enum_body",
+                                                      "enum_body_declarations", "annotation_type_body"):
+                    label = "1" + label  # a local class: javac calls it Outer$1Name
+                parts.append(label)
+            elif p.type == "class_body" and p.parent is not None and p.parent.type in ("object_creation_expression", "enum_constant"):
+                if p.start_byte in names:
+                    parts.append(names[p.start_byte])
+                    break
+            p = p.parent
+        return "$".join(reversed(parts)) if parts else None
+
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type == "enum_constant" and n.child_by_field_name("body") is not None:
+            # `FOO { ... }` in an enum: an anonymous subclass of the enum, numbered with the other anonymous classes
+            body = n.child_by_field_name("body")
+            p = n.parent
+            while p is not None and p.type != "enum_declaration":
+                p = p.parent
+            outer = binary_name(p) if p is not None else None
+            if outer:
+                counters[p.start_byte] = counters.get(p.start_byte, 0) + 1
+                name = f"{outer}${counters[p.start_byte]}"
+                names[body.start_byte] = name
+                sup = p.child_by_field_name("name")
+                brace = body.children[0] if body.children else body
+                cd = {"node": _AnonSpan(body), "name_node": brace, "name": name, "owner": None, "tag": "class",
+                      "props": {"anonymous": True, "new_at": n.start_point.row + 1}}
+                out.append(((body.start_byte, body.end_byte), cd, sup, body))
+        if n.type == "object_creation_expression":
+            body = next((c for c in n.named_children if c.type == "class_body"), None)
+            t = n.child_by_field_name("type")
+            if body is not None and t is not None:
+                p = n.parent
+                while p is not None and p.type not in _JAVA_NAMED and not (
+                        p.type == "class_body" and p.parent is not None and p.parent.type in ("object_creation_expression", "enum_constant")):
+                    p = p.parent
+                if p is not None:
+                    key = p.start_byte
+                    outer = names.get(key) if p.type == "class_body" else binary_name(p)
+                    if outer:
+                        counters[key] = counters.get(key, 0) + 1
+                        name = f"{outer}${counters[key]}"
+                        names[body.start_byte] = name
+                        sup = t
+                        while sup.type in ("generic_type", "scoped_type_identifier", "annotated_type") and sup.named_children:
+                            sup = next((c for c in reversed(sup.named_children) if c.type == "type_identifier"), sup.named_children[0])
+                            if sup.type == "type_identifier":
+                                break
+                        span = (body.start_byte, body.end_byte)
+                        brace = body.children[0] if body.children else body
+                        cd = {"node": _AnonSpan(body), "name_node": brace, "name": name, "owner": None, "tag": "class",
+                              "props": {"anonymous": True, "new_at": n.start_point.row + 1}}
+                        out.append((span, cd, sup, body))
+        stack.extend(reversed(n.children))
+    return out
+
+
+def extract(ctx: FileCtx, lang: str | None = None) -> Extraction:
+    lang = lang or EXT_LANG.get(ctx.ext, "")
     data = ctx.read_bytes()
     if ctx.ext == ".h":
         lang = header_language(data)
@@ -601,11 +704,16 @@ def extract(ctx: FileCtx) -> Extraction:
         fprops["skipped"] = "too large or minified"
         return ex
     try:
-        parser, query, ts = _load(lang)
+        parser, query, ts, degraded = _load(lang)
     except Exception as exc:  # grammar unavailable (e.g. offline first use)
         ex.error = f"grammar unavailable: {exc}"
+        ex.degraded = f"no {lang} grammar could be loaded ({str(exc)[:120]}): only the file node is indexed"
+        fprops["degraded"] = ex.degraded
         fnode.body = clip(data.decode("utf-8", "replace"), 4000)
         return ex
+    if degraded:
+        ex.degraded = degraded
+        fprops["degraded"] = degraded
     if query is None:
         return ex
     # (AUTOSAR sources are parsed with their compiler-abstraction macros spelled out; all text
@@ -668,6 +776,12 @@ def extract(ctx: FileCtx) -> Extraction:
             rx_by_call, ax_by_call = typed_calls(tree.root_node, data, lang, generics)
         except Exception:
             rx_by_call, ax_by_call = {}, {}
+
+    if lang == "java":  # anonymous classes: `new TypeAdapterFactory() { ... }` is a class, named as javac names it
+        for span, cd, sup_name, body in _java_anonymous(tree.root_node, data):
+            raw_defs[span] = (_DEF_PRIO["class"], "class", cd["name_node"], cd["node"])
+            overrides[span] = cd
+            raw_refs.append(("anon_super", sup_name, body))
 
     uids = {ctx.uid}
 
@@ -760,6 +874,10 @@ def extract(ctx: FileCtx) -> Extraction:
             props["np"] = [lo, hi]
             if hi != 0:
                 props["pt"] = param_types(node.child_by_field_name("parameters"), data, lang, generics)
+                if lang == "java":
+                    pg = param_type_args(node.child_by_field_name("parameters"), data, generics)
+                    if pg:
+                        props["pg"] = pg
             ret = java_type_name(node.child_by_field_name("type"), data, generics)
             if ret:
                 props["ret"] = ret
@@ -853,8 +971,8 @@ def extract(ctx: FileCtx) -> Extraction:
 
     # ---- references
     for tag, nn, node in raw_refs:
-        if (nn.start_byte, nn.end_byte) in def_name_spans or (nn.start_byte, nn.end_byte) in ignored:
-            continue
+        if ((nn.start_byte, nn.end_byte) in def_name_spans and tag != "anon_super") or (nn.start_byte, nn.end_byte) in ignored:
+            continue  # (an enum constant's body names its enum, whose name is also a definition)
         if tag in ("module", "import"):
             continue  # imports are handled with bindings below
         name = data[nn.start_byte : nn.end_byte].decode("utf-8", "replace")
@@ -872,7 +990,9 @@ def extract(ctx: FileCtx) -> Extraction:
             if owner is None:
                 continue
             enc = owner
-        if tag == "call" or tag in ("send", "macro"):
+        if tag == "anon_super":
+            rtype = E.INHERITS  # (the resolver turns it into IMPLEMENTS when the supertype is an interface)
+        elif tag == "call" or tag in ("send", "macro"):
             rtype = E.CALLS
         elif tag == "class":
             rtype = E.INHERITS if _HERITAGE.search(node.type) or (node.parent is not None and _HERITAGE.search(node.parent.type)) else E.CALLS
@@ -897,6 +1017,13 @@ def extract(ctx: FileCtx) -> Extraction:
                 is_path = lang in ("rust", "cpp") and pre.rstrip().endswith("::")
             elif re.search(r"(?:\?\.|\.|::|->)\s*$", pre):
                 qual = "?"  # called on an expression (`a.b().c()`): receiver unknown, never unqualified
+        heritage = rtype in (E.INHERITS, E.IMPLEMENTS)
+        if heritage and nn.parent is not None and nn.parent.type in ("scoped_type_identifier", "scoped_identifier"):
+            # `implements IBinder.DeathRecipient`: keep the outer type, or a nested class of the same simple name
+            # (`class DeathRecipient implements IBinder.DeathRecipient`) is taken for its own supertype
+            scope = data[nn.parent.start_byte : nn.start_byte].decode("utf-8", "replace").rstrip(". \t\n")
+            if scope:
+                qual = re.sub(r"\s+", "", scope)
         if lang == "cpp" and rtype == E.CALLS and node.type == "call_expression":
             fnode_ = node.child_by_field_name("function")
             if fnode_ is not None and fnode_.type == "qualified_identifier":
@@ -912,7 +1039,7 @@ def extract(ctx: FileCtx) -> Extraction:
         if qual is None or own:
             hit = None
             # in Rust and Go a bare `f()` is never a method of the enclosing type
-            if cls is not None and (own or lang not in ("rust", "go")):
+            if cls is not None and (own or lang not in ("rust", "go")) and not heritage:
                 hit = next((m for m in cls["members"] if m["name"] == name), None)
             if hit is None and qual is None:
                 hit = top_by_name.get(name)
@@ -965,7 +1092,7 @@ def extract(ctx: FileCtx) -> Extraction:
         if rtype == E.CALLS and lang in ("java", "cpp", "c"):
             args = node.child_by_field_name("arguments")
             if args is not None:
-                props["argc"] = len(args.named_children)
+                props["argc"] = len(call_args(args))
             rx = rx_by_call.get((node.start_byte, node.end_byte))
             if rx is not None:
                 props["rx"] = rx

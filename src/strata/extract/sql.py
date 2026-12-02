@@ -174,8 +174,11 @@ def analyze_sql(sql: str, dialect: str | None = None) -> list[Stmt]:
     return out
 
 
-_ALTER = tuple(c for c in (getattr(exp, "Alter", None), getattr(exp, "AlterTable", None)) if c is not None)
-_TRUNCATE = tuple(c for c in (getattr(exp, "TruncateTable", None),) if c is not None)
+if HAVE_SQLGLOT:
+    _ALTER = tuple(c for c in (getattr(exp, "Alter", None), getattr(exp, "AlterTable", None)) if c is not None)
+    _TRUNCATE = tuple(c for c in (getattr(exp, "TruncateTable", None),) if c is not None)
+else:  # without sqlglot nothing is parsed, but importing this module must still work
+    _ALTER = _TRUNCATE = ()
 
 
 def _stmt(tree: Any) -> Stmt | None:

@@ -55,11 +55,11 @@ Python 3.10+. Tested on 3.10, 3.11 and 3.13. Extras: `code` (tree-sitter), `docs
 |---|---|---|
 | Local directory or file | path | everything below |
 | Any git remote | `https://…`, `git@…`, `ssh://…` (uses your own `git` and credentials) | plus commits, authors, issue references, co-change coupling |
-| Python | `ast` + scope / type analysis | modules, classes, functions, methods, fields, constants; calls, inheritance, overrides, reads / writes, decorators, raises, type uses |
+| Python | `ast` + scope / type analysis | modules, classes, functions, methods, fields, constants; calls, inheritance, overrides, reads / writes, decorators, raises, type uses. Files `ast` cannot parse (Python 2, mixed tabs) are read with tree-sitter instead of being skipped |
 | Rust | tree-sitter + a Cargo-aware resolver | definitions, containment, calls, trait implementations, imports; plus crate and module paths, field / local / return types for method calls, calls inside macro arguments |
 | C, C++ | tree-sitter + a resolver that knows headers, linkage and macros | functions wherever they are defined (out-of-line `Shape::area`, old-style definitions), headers that declare them (`DECLARES`), `static` and anonymous-namespace visibility, `#define open ffopen` aliases and calls made inside macro bodies, receivers typed through fields, locals, `new` and smart pointers, overloads chosen by argument count and type. A `.h` file is read as C++ when its content is C++. AUTOSAR compiler-abstraction macros (`FUNC(void, SWC_CODE) Run(void)`) are understood |
-| Java | tree-sitter + a resolver that knows packages, imports and declared types | calls bound through the declared type of fields, parameters, locals and `var`, through return types (`token.source().close()`), inherited and enclosing-class members, static imports; overloads chosen by argument count and type; a call on a JDK or library type is never bound to an in-repo method of the same name |
-| AUTOSAR ARXML | streaming XML reader | software components, ports, interfaces, data elements, operations, runnables, events, compositions, connectors, signals / PDUs / frames, ECU configuration containers with their parameter values; ports `PROVIDES` / `REQUIRES` interfaces, connectors wire ports (`CONNECTS`), events trigger runnables, runnables read / write data elements and call operations - **and each runnable is tied to the C function that implements it**, each `Rte_Read_…` / `Rte_Write_…` / `Rte_Call_…` in C to the port and data element it goes through. Elements split over several files, relative references and references to files that are not indexed are handled |
+| Java | tree-sitter + a resolver that knows packages, imports and declared types | calls bound through the declared type of fields, parameters, locals and `var`, through return types (`token.source().close()`), inherited and enclosing-class members, static imports; overloads chosen by argument count and type; a call on a JDK or library type is never bound to an in-repo method of the same name; anonymous classes are nodes named as javac names them (`Outer$1`, `Outer$1$1`), with the interface they implement or the class they extend; lambda parameters typed from the functional interface they are passed or assigned to (`robot.applyOn(a -> a.rotate())`), `Outer.Inner` types kept apart from other classes called `Inner`, calls through Mockito `verify(x)` / `doReturn(..).when(x)` |
+| AUTOSAR ARXML | streaming XML reader | software components, ports, interfaces, data elements, operations, runnables, events, compositions, connectors, signals / PDUs / frames, ECU configuration containers with **every parameter value and reference** (each parameter is a node of its own, so `ComBitSize = 16` is searchable and `strata values ComBitSize` lists every value with its owner), configured callback names (`ComNotification`, `OsAlarmCallbackName`) linked to the C function that defines them; ports `PROVIDES` / `REQUIRES` interfaces, connectors wire ports (`CONNECTS`), events trigger runnables, runnables read / write data elements and call operations - **and each runnable is tied to the C function that implements it**, each `Rte_Read_…` / `Rte_Write_…` / `Rte_Call_…` in C to the port and data element it goes through. Elements split over several files, relative references, references written without their leading slash and references to files that are not indexed are handled |
 | 35 other languages | tree-sitter tags (JS, TS, Go, C#, Ruby, PHP, Kotlin, Swift, Scala, …) | definitions, containment, calls, inheritance, imports with bindings |
 | SCIP index (`index.scip`, `--scip`) | scip-typescript, scip-python, scip-java, rust-analyzer, scip-go, scip-clang … | compiler-grade targets for every reference, external symbols with package and version, `implements` / `overrides` |
 | Markdown, reST, HTML, text, PDF, DOCX, notebooks | built-in parsers | section tree, passages, links, mentions of symbols / tables / columns |
@@ -86,8 +86,10 @@ claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 | `kg_connections` | how a file is connected to other files (calls, includes, declarations, shared tables, AUTOSAR ports), with the line behind each link; for two files, the links between them or the chain of files that joins them |
 | `kg_neighbors` | callers, callees, subclasses, readers of a table |
 | `kg_traverse` | multi-hop closure; each result carries the path that reached it |
-| `kg_paths` | k shortest paths between two things, across domains |
-| `kg_impact` | dependents with the dependency chain, tests to run, docs to review, co-changing files |
+| `kg_paths` | between two functions: call chains, through overrides in both directions (`all_edges` for any edge type); otherwise k shortest paths between two things, across domains |
+| `kg_impact` | dependents with the dependency chain, tests to run, docs to review, co-changing files; a text summary under 8 KB by default (`full` for everything) |
+| `kg_tests` | the test files to run after changing one or more symbols or files, nearest first, including tests that reach the code through helpers, fixtures and test base classes |
+| `kg_values` | every value an AUTOSAR parameter or property takes, grouped by value, with owner and file:line; filter by value and by ARXML path, file or folder |
 | `kg_context` | relevance-ranked source packed into a token budget |
 | `kg_locate` | rank the files and symbols most relevant to an issue or task description |
 | `kg_architecture` | components recovered from the dependency graph, with key symbols and inter-component dependencies |
@@ -106,16 +108,21 @@ strata where api/jobs.py:263 tests/test_x.py:44    # which function each line is
 strata users document_jobs                         # functions whose SQL touches a table
 strata connections src/SpeedSensor.c               # the files it uses and the files that use it, each with the evidence
 strata connections src/Controller.c src/SpeedSensor.c   # how two files are connected: links, or the chain between them
-strata show /Components/SpeedSensor/SpeedOut       # AUTOSAR elements are addressed by their path
+strata show /Components/SpeedSensor/SpeedOut       # AUTOSAR elements are addressed by their path: every value, reference, user
+strata show 'cfg/com.arxml:/Com/Com/ComConfig_0/SIGNAL_A'   # the same path in one of several files
+strata values ComTransferProperty --value PENDING --under com/performance   # every value of a parameter, grouped
 strata search "where are sessions signed"
 strata show Flask.wsgi_app
 strata traverse flask.app.Flask.wsgi_app -t CALLS --depth 3
-strata impact flask.config.Config --depth 2
+strata impact flask.config.Config --depth 2       # a summary; --full for every dependent, --json for the raw form
+strata tests src/wm/DisplayRotation.java:DisplayRotation.setRotation   # the test files to run, nearest first, through helpers and fixtures
 strata path docs/runbook.pdf sql/schema.sql::orders.amount
+strata path requests.api.get requests.adapters.HTTPAdapter.send   # call chains, through overrides; --all-edges for any edge
 strata context "fix the daily revenue rebuild" --budget 4000
 strata locate "session cookie is not refreshed when permanent"
 strata architecture
 strata index . --scip index.scip                   # compiler-grade resolution
+strata index . --max-degraded 0.05                # exit 3 when more than 5% of files fell back to a weaker parser
 strata eval                                       # localisation benchmark over your own git history
 strata query 'MATCH (c:class)-[:INHERITS*1..6]->(b {name:"Field"}) RETURN count(DISTINCT c)'
 strata export --format neo4j-csv -o out/          # also jsonl, graphml
@@ -193,6 +200,59 @@ With agents (fully correct · tool output read per question, in tokens · all to
 | Opus | 12/12 · 1,970 · 116k · 5.1 | 12/12 · 380 · 77k · 2.8 | 12/12 · 1,730 · 114k · 5.3 | 12/12 · 2,920 · 136k · 5.2 |
 
 With an agent, accuracy is at the ceiling for every tool, so the difference is cost: Strata used the fewest tokens and the least time with every model, and Haiku with Strata matched Opus without it at well under half the tokens. The Graphify agents ran Graphify for only 0 - 8% of their commands (they preferred grep), so that column mostly measures grep. code-review-graph's output is JSON, which made its arms read more than the no-tool arms for Sonnet and Opus. Caveats: one run per arm, one Python repository, question shapes Strata was built for, and two questions about tables the other two tools do not model. Five agents broke the one-call-at-a-time rule; that changes nothing that was logged, so their answers were kept. One reference answer was wrong at first (the generator counted `re.match()` as calls to a function named `match`) and was corrected by hand; every arm was scored against the corrected one.
+
+### AUTOSAR configuration questions, grep against Strata
+
+Twelve questions on the ECU configurations and C code of TOPPERS a-comstack and ATK2 (19 ARXML files): parameter values,
+filters by value, a signal followed through Com, EcuC, PduR and CanIf, configured callbacks and the C functions behind them,
+OS alarms and schedule tables. Reference answers from `xml.etree`; each arm used grep / sed only, or the same plus Strata
+(`show`, `values`, `search`, `callers`). One run per arm ([benchmarks/arxml](benchmarks/arxml)).
+
+| Agent | fully correct | tool output read, all 12 | agent tokens | Strata commands used |
+|---|---|---|---|---|
+| Haiku, grep | 12 / 12 | 124,000 chars | 168k | - |
+| Haiku, Strata | 12 / 12 | 66,000 chars | 126k | 13 of 28 |
+| Sonnet, grep | 12 / 12 | 63,000 chars | 110k | - |
+| Sonnet, Strata | 12 / 12 | 58,000 chars | 104k | 2 of 24 |
+| Opus, grep | 12 / 12 | 66,000 chars | 116k | - |
+| Opus, Strata | 12 / 12 | 38,000 chars | 91k | 23 of 30 |
+
+Accuracy is at the ceiling for every arm: on files this size grep finds the answer too. Strata halves what the agent
+reads when it is used (Haiku, Opus); Sonnet used it twice and saved little. It wins most on filters by value
+(`values ComTransferProperty --value PENDING`: 1,500 characters against 7,000 - 27,000) and on reference chains
+(`show` lists who refers to an element); it lost on alarm actions and schedule tables, where a broad `search` cost more
+than a targeted grep. Before this round, parameter values were clipped and references written without a leading slash
+were dropped, which is why grep had been doing better.
+
+### Benchmark v2: AOSP frameworks/base, preregistered, 3 repeats
+
+Ten harder questions (callers 3 hops out, callers through overrides, dead code with look-alike names, which override a
+call runs, implementers including lambdas, Java to JNI, change impact with tests, bug localisation from a real fix,
+service-registry wiring, a request path with its forks) on 890k lines of AOSP `frameworks/base`. Reference answers from
+javac and hand-built tables, committed with the prompts and scorer before any run; Sonnet and Opus, each question with
+grep only and with Strata, 3 repeats, 120 runs ([benchmarks/aosp_v2](benchmarks/aosp_v2)).
+
+| Average of 30 runs per cell | Sonnet, grep | Sonnet, Strata | Opus, grep | Opus, Strata |
+|---|---|---|---|---|
+| score | 0.89 | 0.93 | 0.93 | 0.93 |
+| wall-clock per question | 56 s | 37 s | 103 s | 81 s |
+| tool output read | 26k chars | 22k chars | 39k chars | 30k chars |
+| commands / files opened | 11.1 / 6.7 | 6.2 / 3.5 | 14.1 / 8.3 | 10.5 / 4.3 |
+| agent tokens | 67.7k | 65.5k | 75.1k | 70.4k |
+
+By the rule fixed before the runs (score within 0.03 and time or tokens lower in every repeat) Strata wins for both
+models: equal accuracy, and time, tool output and tokens lower in each of the three repeats. Token savings are small
+(3 - 6%) because most of a run is the agent's own context. Per question it won 12 of 20 model-question cells (callers,
+override-aware callers, dead code, JNI, the service registry, where Opus took 126 s instead of 244 s), tied 6 and lost
+2 (bug localisation and the request path for Opus, which read more with it). Sonnet's score gap is mostly one grep run
+that broke the rules and saved nothing; without rule-breaking runs it is 0.92 / 0.93.
+
+The one question every run failed was change impact: about 0.6 in both arms, because the tests that matter reach the
+method through a test helper's constructor, four or more calls away, and no agent followed them. `strata impact` now
+looks for tests past its depth and `strata tests` lists them: on that question it returns 54 of the 56 test files
+javac finds and nothing else. Other fixes the runs exposed are in the Java row above. Caveats: Claude models only; the
+javac reference ran without android.jar and resolved 86% of calls, so four answer sets are approximate and four were
+corrected after the first repeat (logged, both arms rescored); same-arm runs overlapped in time.
 
 ### A map for people
 
@@ -310,12 +370,12 @@ Other honest details: ranking settings were chosen on 62 tasks from 8 repositori
 
 - **Without a SCIP index, non-Python resolution is heuristic.** Against a compiler, calls reach 0.91 precision / 0.85 recall on TypeScript, 0.99 / 0.83 on Rust, and 0.98 - 1.00 precision with 0.81 - 0.99 recall on C, C++ and Java (see the table above for which samples were held out; one to three code bases per language). Go uses the generic rules and is unmeasured. Generate a SCIP index (one command for most languages) when the edges have to be exact.
 - **C and C++ are read without a preprocessor.** Strata does not know which `#if` branch your build takes, so it links to every variant of a function, and it cannot see through macros that build names (`PREFIX##name`) or that hide a function signature (other than AUTOSAR's `FUNC` / `P2VAR` family, which it knows). Calls through function pointers have no target. Template code is resolved only as far as the written types go.
-- **ARXML support was built from the AUTOSAR schema's conventions and tested on small models**: a model written for the tests and the sample files of the open-source `autosarfactory` library (16 files). No production ECU extract was available, so behaviour and speed on files of hundreds of megabytes are untested. Connectors are recorded between the ports of component *types*: two instances of one type share those edges. `Rte_` calls are matched to ports by name, using the component whose runnable symbol is defined in the same C file.
+- **ARXML support was built from the AUTOSAR schema's conventions and tested on small models**: a model written for the tests, the sample files of the open-source `autosarfactory` library (16 files) and the ECU configurations of TOPPERS a-comstack and ATK2 (19 files, up to 8,000 lines, 5,400 parameter values). No production ECU extract was available, so behaviour and speed on files of hundreds of megabytes are untested. Connectors are recorded between the ports of component *types*: two instances of one type share those edges. `Rte_` calls are matched to ports by name, using the component whose runnable symbol is defined in the same C file.
 - **No-model localisation tops out near 50% top-1 on SWE-bench Lite.** That is embedding-retriever territory, well short of LLM agents (77%+). Use `locate` to hand an agent its starting points, not as the final answer.
 - **SCIP was exercised with scip-typescript and scip-python only.** The reader handles the format generally, but other indexers are untested. A Python index built in an environment where the project is also *installed* reports in-repo symbols as external; Strata maps those back, which worked on Flask and may not on every layout.
 - **Global passes re-run on every change.** Parsing is incremental, but symbol resolution and linking are recomputed over all references (4 – 6 s on Django). Fine per commit, slow per keystroke.
-- **The default embedder is lexical, not semantic, and measurably adds nothing over BM25.** It is a feature-hashing embedder that needs no model. Plug in a real one with `--embedder st:<model>` or `--embedder module:function`; I could not download a model in my test environment, so that path is unexercised.
-- **Single-node storage.** One SQLite file with an in-memory CSR snapshot for traversal. It was exercised to 90k nodes / 334k edges; it is not a clustered database and makes no attempt to be one. `strata export` moves the graph into Neo4j or anything else.
+- **No semantic search unless you bring a model.** Search is exact symbol lookup plus BM25. The built-in feature-hashing embedder measurably added nothing over BM25, so its vectors are no longer built (`--embedder hash` still does). Plug in a real model with `--embedder st:<model>` or `--embedder module:function`; I could not download a model in my test environment, so that path is unexercised.
+- **Single-node storage.** One SQLite file with an in-memory CSR snapshot for traversal. The file is about three times the size of the source it indexes (references packed per file, text stored once and compressed, a full-text index that keeps no copy of the text): 133 MB for 890k lines (45 MB) of AOSP Java and C++, down from 313 MB; 137 MB for Django. A graph built by an earlier version is upgraded in place the first time it is opened for writing (312 MB to 155 MB on AOSP, its vectors kept), and served as it is when opened read-only. It was exercised to 90k nodes / 334k edges; it is not a clustered database and makes no attempt to be one. `strata export` moves the graph into Neo4j or anything else.
 - **Object stores and non-SQLite databases** go through fsspec and SQLAlchemy and were tested against fsspec's in-memory filesystem and SQLite URLs only. I had no S3 bucket or Postgres to point at.
 - **Not everything wired is exercised.** Tests and real-repo runs cover Python, TypeScript, JavaScript, Go, Java, C, C++ and Rust; the other languages use the same code path but I did not run them. Hudi, ORC, Feather and gzipped CSV are implemented and untested.
 - **`kg_architecture` is a map, not a verified decomposition.** The components come from community detection on the dependency graph and were checked by eye on Flask and Django, not against a labelled architecture.

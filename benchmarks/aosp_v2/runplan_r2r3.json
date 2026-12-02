@@ -1,0 +1,171 @@
+{
+ "repeats": [
+  2,
+  3
+ ],
+ "strata": "base bf4acf8 + uncommitted diff sha256 52d2871481b3 (repeats 2-3: lambda parameters, qualified supertypes, comments not counted as arguments, overload choice with >6 arguments, deeper call-chain search)",
+ "gold": "gold_v2.json (fix log GOLD_FIXES.md)",
+ "arm_order": {
+  "sonnet-H01-r2": [
+   "A",
+   "B"
+  ],
+  "sonnet-H02-r2": [
+   "A",
+   "B"
+  ],
+  "sonnet-H03-r2": [
+   "B",
+   "A"
+  ],
+  "sonnet-H04-r2": [
+   "A",
+   "B"
+  ],
+  "sonnet-H05-r2": [
+   "A",
+   "B"
+  ],
+  "sonnet-H06-r2": [
+   "B",
+   "A"
+  ],
+  "sonnet-H07-r2": [
+   "A",
+   "B"
+  ],
+  "sonnet-H08-r2": [
+   "B",
+   "A"
+  ],
+  "sonnet-H09-r2": [
+   "B",
+   "A"
+  ],
+  "sonnet-H10-r2": [
+   "A",
+   "B"
+  ],
+  "opus-H01-r2": [
+   "A",
+   "B"
+  ],
+  "opus-H02-r2": [
+   "B",
+   "A"
+  ],
+  "opus-H03-r2": [
+   "B",
+   "A"
+  ],
+  "opus-H04-r2": [
+   "B",
+   "A"
+  ],
+  "opus-H05-r2": [
+   "B",
+   "A"
+  ],
+  "opus-H06-r2": [
+   "B",
+   "A"
+  ],
+  "opus-H07-r2": [
+   "B",
+   "A"
+  ],
+  "opus-H08-r2": [
+   "B",
+   "A"
+  ],
+  "opus-H09-r2": [
+   "A",
+   "B"
+  ],
+  "opus-H10-r2": [
+   "A",
+   "B"
+  ],
+  "sonnet-H01-r3": [
+   "B",
+   "A"
+  ],
+  "sonnet-H02-r3": [
+   "B",
+   "A"
+  ],
+  "sonnet-H03-r3": [
+   "B",
+   "A"
+  ],
+  "sonnet-H04-r3": [
+   "B",
+   "A"
+  ],
+  "sonnet-H05-r3": [
+   "A",
+   "B"
+  ],
+  "sonnet-H06-r3": [
+   "B",
+   "A"
+  ],
+  "sonnet-H07-r3": [
+   "A",
+   "B"
+  ],
+  "sonnet-H08-r3": [
+   "A",
+   "B"
+  ],
+  "sonnet-H09-r3": [
+   "B",
+   "A"
+  ],
+  "sonnet-H10-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H01-r3": [
+   "B",
+   "A"
+  ],
+  "opus-H02-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H03-r3": [
+   "B",
+   "A"
+  ],
+  "opus-H04-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H05-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H06-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H07-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H08-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H09-r3": [
+   "A",
+   "B"
+  ],
+  "opus-H10-r3": [
+   "A",
+   "B"
+  ]
+ },
+ "batching": "per repeat: phase 1 = first arm of every question (one arm per batch), phase 2 = second arm"
+}

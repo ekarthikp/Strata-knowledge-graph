@@ -51,7 +51,7 @@ DB_SCHEMES = {
 FS_SCHEMES = {"s3", "s3a", "gs", "gcs", "abfs", "abfss", "az", "adl", "hdfs", "webhdfs", "memory", "ftp", "sftp",
               "oss", "r2", "smb"}  # fmt: skip
 #: Bump when extractor output changes so existing graphs re-extract on the next run.
-EXTRACT_VERSION = "9"
+EXTRACT_VERSION = "11"
 HASH_LIMIT = 64 * 1024 * 1024
 MAX_TEXT_BYTES = 5 * 1024 * 1024
 _TEXT_KEYS = {"python", "treesitter", "markdown", "rst", "text", "html", "notebook", "sql", "config", "manifest"}
@@ -246,7 +246,8 @@ class Indexer:
         existing = s.artifacts(sid)
         seen: set[str] = set()
         rep = {"source": name, "files": len(plain), "lake_tables": len(tables), "indexed": 0, "unchanged": 0,
-               "removed": 0, "errors": 0}  # fmt: skip
+               "removed": 0, "errors": 0, "degraded": 0}  # fmt: skip
+        told: set[str] = set()
         # structural nodes
         root_uid = f"{name}:."
         table_dirs = {r for r in tables if r}
@@ -288,6 +289,13 @@ class Indexer:
             if ex.error:
                 rep["errors"] += 1
                 self.log(f"  ! {relpath}: {ex.error[:160]}")
+            if ex.degraded:
+                rep["degraded"] += 1
+                lang = ex.extractor.split(":", 1)[-1]
+                rep.setdefault("degraded_by", {})[lang] = rep.get("degraded_by", {}).get(lang, 0) + 1
+                if ex.degraded not in told:
+                    told.add(ex.degraded)
+                    self.log(f"  ! WARNING: {ex.degraded}")
             s.write_extraction(sid, relpath, sha, size, mt, ex)
             rep["indexed"] += 1
 
@@ -406,9 +414,12 @@ class Indexer:
         t = time.time()
         out["link"] = Linker(self.store).run()
         self.log(f"linked in {time.time() - t:.1f}s")
-        if not self.options.get("no_vectors"):
+        # Vectors only for a real embedder (or a graph that already has them): the built-in hashing embedder was
+        # measured to add nothing over BM25, and its vectors were a tenth of the database.
+        spec = self.options.get("embedder") or self.store.meta_get("embedder")
+        if spec and not self.options.get("no_vectors"):
             t = time.time()
-            out["vectors"] = embed_missing(self.store, self.options.get("embedder"))
+            out["vectors"] = embed_missing(self.store, None if str(spec).startswith("hash") else spec)
             self.log(f"embedded {out['vectors']} nodes in {time.time() - t:.1f}s")
         self.store.bump_version()
         self.dirty = False

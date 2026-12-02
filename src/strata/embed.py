@@ -26,7 +26,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from .model import K
-from .store import Store
+from .store import Store, _unpack_text
 from .textutil import STOPWORDS, split_ident
 
 EMBED_KINDS = (K.FUNCTION, K.METHOD, K.CLASS, K.INTERFACE, K.ENUM, K.TYPE, K.SECTION, K.CHUNK, K.TABLE,
@@ -125,12 +125,12 @@ def embed_missing(store: Store, spec: str | None = None, batch: int = 512) -> in
         if store.meta_get("embedder") != emb.name:
             store.db.execute("DELETE FROM vectors")
             store.meta_set("embedder", emb.name)
-        q = (f"SELECT n.id, n.name, n.qname, f.signature, f.doc, f.body FROM nodes n JOIN fts f ON f.rowid = n.id "
+        q = (f"SELECT n.id, n.name, n.qname, t.data FROM nodes n LEFT JOIN texts t ON t.node_id = n.id "
              f"WHERE n.kind IN ({','.join('?' * len(EMBED_KINDS))}) AND n.id NOT IN (SELECT node_id FROM vectors)")  # fmt: skip
         rows = store.db.execute(q, EMBED_KINDS).fetchall()
         for i in range(0, len(rows), batch):
             part = rows[i : i + batch]
-            vecs = emb.embed([node_text(r[1], r[2], r[3] or "", r[4] or "", r[5] or "") for r in part])
+            vecs = emb.embed([node_text(r[1], r[2], *(_unpack_text(r[3]) if r[3] else ("", "", ""))) for r in part])
             store.put_vectors((r[0], v.astype(np.float16).tobytes()) for r, v in zip(part, vecs))
         store.db.execute("DELETE FROM vectors WHERE node_id NOT IN (SELECT id FROM nodes)")
     return len(rows)

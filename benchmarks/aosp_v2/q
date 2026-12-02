@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""q <run_id> <command...>: the only way a benchmark agent may look at the code. Logs everything it returns.
+
+A run id names model, arm, question and repeat: opus-B-H03-r1. Arm A has grep / find / file reading; arm B has the
+same plus Strata. The wall-clock limit of the question starts at the first command; after it, commands are refused
+and an answer is recorded as late (scored as a timeout)."""
+import json, os, re, shlex, subprocess, sys, time
+B = "/tmp/aosp/prereg"
+RUNS = "/tmp/aosp/runs"
+ALLOWED = {"grep", "rg", "find", "ls", "sed", "head", "tail", "cat", "wc", "sort", "uniq", "cut", "nl"}
+CAP, TOTAL_CAP = 20000, 600000
+CFG = json.load(open(f"{B}/config.json"))
+
+def segments(cmd):
+    segs, cur, quote, bare = [], [], None, []
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote:
+            if ch == quote: quote = None
+            cur.append(ch)
+        elif ch in "'\"":
+            quote = ch; cur.append(ch)
+        elif ch in "|;" or cmd[i:i+2] == "&&":
+            segs.append("".join(cur)); cur = []
+            if cmd[i:i+2] in ("||", "&&"): i += 1
+        else:
+            cur.append(ch); bare.append(ch)
+        i += 1
+    segs.append("".join(cur))
+    return segs, "".join(bare)
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit("usage: q <run_id> <command>")
+    rid, cmd = sys.argv[1], " ".join(sys.argv[2:]).strip()
+    m = re.fullmatch(r"(sonnet|opus|haiku)-([AB])-(H\d\d)-r(\d)", rid)
+    if not m:
+        sys.exit("bad run id")
+    model, arm, qid, rep = m.groups()
+    qc = CFG["questions"][qid]
+    os.makedirs(RUNS, exist_ok=True)
+    logp = f"{RUNS}/{rid}.jsonl"
+    log = [json.loads(l) for l in open(logp)] if os.path.exists(logp) else []
+    now = time.time()
+    start = log[0]["t"] if log else now
+    late = now - start > qc["limit_min"] * 60
+    used = sum(x["chars"] for x in log)
+    def record(out, **kw):
+        with open(logp, "a") as f:
+            f.write(json.dumps(dict({"t": now, "cmd": cmd[:500], "chars": len(out)}, **kw)) + "\n")
+    if cmd.startswith("answer "):
+        try:
+            ans = json.loads(cmd[7:])
+        except Exception as e:
+            sys.exit(f"answer is not valid JSON: {e}")
+        json.dump({"answer": ans, "late": late, "elapsed_s": round(now - start, 1)}, open(f"{RUNS}/{rid}.answer.json", "w"))
+        record("", kind="answer", late=late)
+        print("saved" + (" (after the time limit: scored as a timeout)" if late else "")); return
+    if late:
+        record("", kind="refused-late")
+        sys.exit(f"refused: the {qc['limit_min']} minute limit for this question has passed. Save your answer now.")
+    if used > TOTAL_CAP:
+        record("", kind="refused-cap")
+        sys.exit(f"refused: this run has read {TOTAL_CAP:,} characters, its cap. Save your answer now.")
+    snap = qc.get("snap", CFG["snap"])
+    if cmd == "question":
+        out = open(f"{B}/qs/{qid}.md").read()
+        kind = "question"
+    else:
+        segs, bare = segments(cmd)
+        if "$(" in cmd or "`" in cmd or ".." in bare or re.search(r"[<>~&]", bare) or re.search(r"(^|\s)/", bare) \
+                or re.search(r"\b(git|curl|wget|pip|python\d?|awk|perl|xargs)\b", bare):
+            record("", kind="refused")
+            sys.exit("refused: relative paths inside the snapshot only; no redirection, command substitution, xargs, awk, git, network or python")
+        heads = []
+        for seg in segs:
+            head = (seg.strip().split() or [""])[0]
+            heads.append(head)
+            if head == "strata" and arm == "B": continue
+            if head not in ALLOWED:
+                record("", kind="refused")
+                sys.exit(f"refused: '{head}' is not available in this arm (allowed: {'strata, ' if arm == 'B' else ''}{', '.join(sorted(ALLOWED))})")
+        db = qc.get("db", CFG["db"]) if rep == "1" else qc.get("db_v2", CFG["db_v2"])  # repeats 2-3 use the fixed Strata
+        pre = f'strata() {{ command strata --db {db} "$@" 2>&1; }}; ' if arm == "B" else ""
+        try:
+            r = subprocess.run(["bash", "-c", pre + cmd], cwd=snap, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            out = r.stdout + (("\n[stderr] " + r.stderr[-800:]) if r.stderr.strip() and not r.stdout.strip() else "")
+        except subprocess.TimeoutExpired:
+            out = "[timed out after 120 s]"
+        kind = "strata" if "strata" in heads else "text"
+    full = len(out)
+    if len(out) > CAP:
+        out = out[:CAP] + f"\n[output truncated at {CAP} characters]"
+    opened = []
+    if kind == "text":
+        try:
+            toks = shlex.split(cmd)
+        except ValueError:
+            toks = cmd.split()
+        opened = sorted({t for t in toks if not t.startswith("-") and os.path.isfile(os.path.join(snap, t))})
+    record(out, kind=kind, full_chars=full, files=opened)
+    sys.stdout.write(out)
+
+if __name__ == "__main__":
+    main()

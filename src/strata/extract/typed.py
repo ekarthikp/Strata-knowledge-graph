@@ -146,6 +146,14 @@ _WRAP_DECL = ("pointer_declarator", "reference_declarator", "parenthesized_decla
 _CALL_ID = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 
 
+_COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
+
+
+def call_args(args) -> list:
+    """The arguments of an argument list, without the comments tree-sitter keeps among them (`f(x /* why */)`)."""
+    return [c for c in args.named_children if c.type not in _COMMENTS] if args is not None else []
+
+
 def _txt(node, data: bytes) -> str:
     return data[node.start_byte : node.end_byte].decode("utf-8", "replace")
 
@@ -212,7 +220,9 @@ def c_type_name(node, data: bytes, generics: frozenset | set = frozenset()) -> s
     return None
 
 
-def java_type_name(node, data: bytes, generics: frozenset | set = frozenset()) -> str | None:
+def java_type_name(node, data: bytes, generics: frozenset | set = frozenset(), scoped: bool = False) -> str | None:
+    """Simple name of a Java type; with ``scoped``, `Outer.Inner` stays dotted (`new TestDisplayContent.Builder()`
+    is not any other class called Builder)."""
     if node is None:
         return None
     t = node.type
@@ -220,12 +230,19 @@ def java_type_name(node, data: bytes, generics: frozenset | set = frozenset()) -
         name = _txt(node, data)
         return None if name in generics or name == "var" else name
     if t == "generic_type":
-        return java_type_name(node.named_children[0], data, generics) if node.named_children else None
+        return java_type_name(node.named_children[0], data, generics, scoped) if node.named_children else None
     if t == "scoped_type_identifier":
         ids = [c for c in node.named_children if c.type == "type_identifier"]
-        return _txt(ids[-1], data) if ids else None
+        if not ids:
+            return None
+        if scoped:
+            parts = [_txt(c, data) for c in ids]
+            # keep the outer class (`Outer.Inner`), drop a package prefix (`com.acme.Outer.Inner`)
+            parts = [x for x in parts if x[:1].isupper()] or parts[-1:]
+            return ".".join(parts[-2:])
+        return _txt(ids[-1], data)
     if t == "annotated_type":
-        return java_type_name(node.named_children[-1], data, generics) if node.named_children else None
+        return java_type_name(node.named_children[-1], data, generics, scoped) if node.named_children else None
     return None
 
 
@@ -528,6 +545,48 @@ def param_types(plist, data: bytes, lang: str, generics: set[str] | frozenset = 
     return out[:8]
 
 
+def param_type_args(plist, data: bytes, generics: set[str] | frozenset = frozenset()) -> list[list[str]] | None:
+    """Java: the type arguments of each parameter's type (`Consumer<Foo>` -> ["Foo"]), so a lambda passed there
+    knows the type of its own parameters. None when no parameter is generic."""
+    out: list[list[str]] = []
+    if plist is None:
+        return None
+    for p in plist.named_children:
+        if p.type not in ("formal_parameter", "spread_parameter"):
+            continue
+        ty = p.child_by_field_name("type")
+        while ty is not None and ty.type == "annotated_type" and ty.named_children:
+            ty = ty.named_children[-1]
+        args: list[str] = []
+        if ty is not None and ty.type == "generic_type":
+            ta = next((c for c in ty.named_children if c.type == "type_arguments"), None)
+            for a in (ta.named_children if ta is not None else []):
+                if a.type == "wildcard":  # `? super Foo`, `? extends Foo`
+                    a = a.named_children[-1] if a.named_children else None
+                args.append(java_type_name(a, data, generics) or "?")
+        out.append(args)
+    return out[:8] if any(out) else None
+
+
+_MOCK_PASS = frozenset({"verify", "when"})
+_MOCK_DO = frozenset({"doReturn", "doNothing", "doAnswer", "doThrow", "doCallRealMethod"})
+
+
+def _type_args(ty, data: bytes, generics) -> tuple[str | None, list[str]]:
+    """(simple name, type arguments) of a declared Java type: `Consumer<WindowState>` -> ("Consumer", ["WindowState"])."""
+    while ty is not None and ty.type == "annotated_type" and ty.named_children:
+        ty = ty.named_children[-1]
+    name = java_type_name(ty, data, generics)
+    args: list[str] = []
+    if ty is not None and ty.type == "generic_type":
+        ta = next((c for c in ty.named_children if c.type == "type_arguments"), None)
+        for a in (ta.named_children if ta is not None else []):
+            if a.type == "wildcard":
+                a = a.named_children[-1] if a.named_children else None
+            args.append(java_type_name(a, data, generics) or "?")
+    return name, args
+
+
 def typed_calls(root, data: bytes, lang: str, generics: set[str]) -> tuple[dict, dict]:
     """(receiver expression, argument expressions) of every call in a C++ or Java file, by call span."""
     out: dict[tuple[int, int], list] = {}
@@ -538,11 +597,11 @@ def typed_calls(root, data: bytes, lang: str, generics: set[str]) -> tuple[dict,
     tname = java_type_name if java else c_type_name
 
     def T(node) -> list | None:
-        n = tname(node, data, generics)
+        n = tname(node, data, generics, True) if java else tname(node, data, generics)
         return ["T", n] if n else None
 
     def nargs(args) -> int:
-        return len(args.named_children) if args is not None else 0
+        return len(call_args(args))
 
     def expr(n, depth: int = 0) -> list | None:
         if n is None or depth > 8:
@@ -572,6 +631,23 @@ def typed_calls(root, data: bytes, lang: str, generics: set[str]) -> tuple[dict,
             nm = n.child_by_field_name("name")
             if nm is None or (obj is not None and obj.type == "super"):
                 return None
+            mname = _txt(nm, data)
+            if java and mname in _MOCK_PASS:
+                # Mockito: `verify(x).m()`, `doReturn(v).when(x).m()`, `inOrder.verify(x).m()` call m on x itself
+                head = obj
+                while head is not None and head.type == "method_invocation" and head.child_by_field_name("object") is not None:
+                    head = head.child_by_field_name("object")
+                hn = head.child_by_field_name("name") if head is not None and head.type == "method_invocation" else None
+                if mname == "verify" or (hn is not None and _txt(hn, data) in _MOCK_DO):
+                    first = call_args(n.child_by_field_name("arguments"))
+                    if first:
+                        return expr(first[0], depth + 1)
+            if java and obj is None and mname in ("mock", "spy"):  # `mock(Foo.class)`, `spy(foo)`
+                first = call_args(n.child_by_field_name("arguments"))
+                if first and first[0].type == "class_literal" and first[0].named_children:
+                    return T(first[0].named_children[0])
+                if first and mname == "spy":
+                    return expr(first[0], depth + 1)
             base = expr(obj, depth + 1) if obj is not None else None
             if obj is not None and base is None:
                 return None
@@ -664,12 +740,31 @@ def typed_calls(root, data: bytes, lang: str, generics: set[str]) -> tuple[dict,
                     sc.bind(_txt(nm, data), T(ty))
             elif t == "lambda_expression":
                 ps = n.child_by_field_name("parameters")
+                names = []
                 if ps is not None:
                     if ps.type == "identifier":
-                        sc.bind(_txt(ps, data), None)
+                        names = [ps]
                     elif ps.type == "inferred_parameters":
-                        for c in ps.named_children:
-                            sc.bind(_txt(c, data), None)
+                        names = [c for c in ps.named_children if c.type == "identifier"]
+                # `robot.applyOnActivity(a -> a.rotate())`: `a` has the type the called method's parameter gives it
+                call, idx = None, -1
+                al = n.parent
+                if al is not None and al.type == "argument_list" and al.parent is not None and al.parent.type == "method_invocation":
+                    idx = next((i for i, c in enumerate(call_args(al)) if (c.start_byte, c.end_byte) == (n.start_byte, n.end_byte)), -1)
+                    call = expr(al.parent) if idx >= 0 else None
+                decl_t = None  # `ToBooleanFunction<WindowState> f = w -> w.isVisible();` (a field or a local)
+                if call is None and al is not None and al.type == "variable_declarator" and al.parent is not None \
+                        and al.parent.type in ("field_declaration", "local_variable_declaration", "constant_declaration"):
+                    fi, targs = _type_args(al.parent.child_by_field_name("type"), data, generics)
+                    if fi:
+                        decl_t = (fi, targs)
+                for i, nm in enumerate(names):
+                    if call is not None:
+                        sc.bind(_txt(nm, data), ["lp", call, idx, i])
+                    elif decl_t is not None:
+                        sc.bind(_txt(nm, data), ["lt", decl_t[0], decl_t[1], i])
+                    else:
+                        sc.bind(_txt(nm, data), None)
         else:
             if t in ("parameter_declaration", "optional_parameter_declaration"):
                 p, hops = n.parent, 0  # a prototype's parameter names are not in scope anywhere
@@ -706,10 +801,11 @@ def typed_calls(root, data: bytes, lang: str, generics: set[str]) -> tuple[dict,
 
     def arg_types(args) -> list | None:
         """What is known about each argument - enough to tell `f(String)` from `f(Reader)`."""
-        if args is None or not args.named_children or len(args.named_children) > 6:
+        al = call_args(args)
+        if not al:
             return None
         res: list = []
-        for a in args.named_children:
+        for a in al[:8]:  # (parameter types are kept for the first 8 parameters: enough to tell overloads apart)
             lit = lits.get(a.type)
             e = ["L", lit] if lit else expr(a)
             if e is not None and e[0] == "id" and not java:

@@ -1,0 +1,8 @@
+sonnet-A-H01-r1	ran '; /bin/true' outside q once; two q calls in one message (possible parallel)
+sonnet-A-H02-r1	one refused awk attempt (no effect)
+sonnet-A-H03-r1	one refused awk attempt (no effect)
+opus-B-H02-r1	first message ran two Bash calls at once, one a stray 'strata refs setFrozen' outside q (unrelated to the question)
+sonnet-A-H05-r3	VOID: two Bash calls at once twice, stopped without saving an answer (scores 0 as no answer)
+sonnet-A-H10-r3	VOID: several Bash calls held 2-3 q commands (parallel)
+sonnet-A-H06-r3	VOID: two Bash calls in parallel (one awk, refused)
+opus-B-H08-r3	VOID: first two q calls sent together (one unrelated strata call)

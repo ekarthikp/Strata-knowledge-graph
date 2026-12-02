@@ -11,7 +11,12 @@ Design points
   is ``delete artifact -> insert artifact`` with nothing else touched.
 * **Manual id allocation** keeps bulk inserts free of read-back queries.
 * **Refs are kept**, not thrown away after resolution, so symbol resolution
-  can be re-run globally without re-parsing anything.
+  can be re-run globally without re-parsing anything. They are stored packed:
+  one zlib-compressed block per artifact (a reference is only ever read in bulk).
+* **Text is stored once.** The full-text index keeps no copy of what it indexes
+  (a contentless FTS5 table); signatures, docstrings and bodies live in ``texts``,
+  compressed. A database is a fraction of the size of a naive layout: on 890k lines
+  of AOSP Java and C++, 125 MB against 313 MB.
 """
 from __future__ import annotations
 
@@ -19,6 +24,7 @@ import json
 import re
 import sqlite3
 import time
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
@@ -26,7 +32,7 @@ from typing import Any, Iterable, Iterator, Sequence
 from .model import Extraction, K, Node, NodeRec
 from .textutil import camel_subtokens, ident_tokens
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -55,15 +61,30 @@ CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, type);
 CREATE INDEX IF NOT EXISTS edges_type ON edges(type);
 CREATE INDEX IF NOT EXISTS edges_origin ON edges(origin);
 CREATE INDEX IF NOT EXISTS edges_artifact ON edges(artifact_id);
-CREATE TABLE IF NOT EXISTS refs(
-  id INTEGER PRIMARY KEY, artifact_id INTEGER, src_uid TEXT NOT NULL, type TEXT NOT NULL,
-  name TEXT NOT NULL, candidates TEXT, line INTEGER, count INTEGER NOT NULL DEFAULT 1, props TEXT);
-CREATE INDEX IF NOT EXISTS refs_artifact ON refs(artifact_id);
-CREATE INDEX IF NOT EXISTS refs_type ON refs(type);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-  name, qname, tokens, signature, doc, body, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS refpacks(
+  artifact_id INTEGER PRIMARY KEY, n INTEGER NOT NULL, types TEXT NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS texts(node_id INTEGER PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS vectors(node_id INTEGER PRIMARY KEY, vec BLOB NOT NULL);
 """
+
+# Index only: the text itself is in `texts`. (contentless_delete needs SQLite 3.43; older builds keep a content copy.)
+_FTS_COLS = "name, qname, tokens, signature, doc, body"
+_FTS_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(" + _FTS_COLS +
+            ", content='', contentless_delete=1, tokenize='porter unicode61')")  # fmt: skip
+_FTS_DDL_OLD = "CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(" + _FTS_COLS + ", tokenize='porter unicode61')"
+
+
+def _pack_text(sig: str, doc: str, body: str) -> bytes | None:
+    if not (sig or doc or body):
+        return None
+    raw = "\x00".join((sig, doc, body)).encode("utf-8")
+    return b"z" + zlib.compress(raw, 6) if len(raw) > 96 else b"r" + raw
+
+
+def _unpack_text(b: bytes) -> tuple[str, str, str]:
+    raw = zlib.decompress(b[1:]) if b[:1] == b"z" else b[1:]
+    parts = raw.decode("utf-8", "replace").split("\x00")
+    return (parts + ["", "", ""])[0], (parts + ["", "", ""])[1], "\x00".join(parts[2:]) if len(parts) > 2 else ""
 
 _NODE_COLS = "id, uid, kind, name, qname, source_id, artifact_id, path, start_line, end_line, lang, props"
 
@@ -97,9 +118,19 @@ class Store:
             self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
+            old_refs = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='refs' AND type='table'").fetchone()
             self.db.executescript(_DDL)
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='fts'").fetchone():
+                try:
+                    self.db.execute(_FTS_DDL)
+                except sqlite3.OperationalError:  # SQLite older than 3.43
+                    self.db.execute(_FTS_DDL_OLD)
+            if old_refs:
+                self._migrate_v1()
             if self.meta_get("schema_version") is None:
                 self.meta_set("schema_version", str(SCHEMA_VERSION))
+        # a schema-1 graph opened read-only cannot be upgraded: read it in its old layout
+        self._legacy = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='refs' AND type='table'").fetchone() is not None
         self.db.execute("PRAGMA cache_size=-65536")
         self.db.execute("PRAGMA temp_store=MEMORY")
         self._next_node_id = (self.db.execute("SELECT max(id) FROM nodes").fetchone()[0] or 0) + 1
@@ -108,6 +139,82 @@ class Store:
         self._in_tx = False
 
     # ------------------------------------------------------------------ infra
+    def _migrate_v1(self) -> None:
+        """Schema 1 (a row per reference, text copied into the FTS table) -> packed refs and stored text."""
+        import logging
+
+        logging.getLogger("strata").warning("upgrading the graph database to the compact layout (one-off)")
+        d = self.db
+        d.execute("BEGIN IMMEDIATE")
+        by_art: dict[int, list] = {}
+        for aid, src, rtype, name, cands, line, count, props in d.execute(
+                "SELECT artifact_id, src_uid, type, name, candidates, line, count, props FROM refs ORDER BY id"):  # fmt: skip
+            by_art.setdefault(aid or 0, []).append(
+                (src, rtype, name, json.loads(cands) if cands else [], line, count, json.loads(props) if props else None))
+        for aid, rows in by_art.items():
+            self._put_refpack(aid, rows)
+        cols = [r[1] for r in d.execute("PRAGMA table_info(fts)")]
+        has_content = d.execute("SELECT 1 FROM sqlite_master WHERE name='fts_content'").fetchone() is not None
+        if has_content and "body" in cols:
+            rows = d.execute("SELECT rowid, name, qname, tokens, signature, doc, body FROM fts").fetchall()
+            d.executemany("INSERT OR REPLACE INTO texts(node_id, data) VALUES(?,?)",
+                          [(r[0], t) for r in rows if (t := _pack_text(r[4] or "", r[5] or "", r[6] or ""))])  # fmt: skip
+            d.execute("DROP TABLE fts")
+            try:
+                d.execute(_FTS_DDL)
+            except sqlite3.OperationalError:
+                d.execute(_FTS_DDL_OLD)
+            d.executemany(f"INSERT INTO fts(rowid, {_FTS_COLS}) VALUES(?,?,?,?,?,?,?)", rows)
+        d.execute("DROP TABLE refs")
+        self.meta_set("schema_version", str(SCHEMA_VERSION))
+        d.execute("COMMIT")
+        d.execute("VACUUM")
+
+    def _put_refpack(self, artifact_id: int, rows: list) -> None:
+        """Store the references of one artifact as one compressed block. A row is
+        (src_uid, type, name, candidates, line, count, props); uids lose the artifact's common prefix."""
+        if not rows:
+            return
+        pre = rows[0][0]
+        for r in rows[1:]:
+            while not r[0].startswith(pre):
+                pre = pre[:-1]
+        body = {"p": pre, "r": [[r[0][len(pre):], r[1], r[2], r[3], r[4], r[5], r[6]] for r in rows]}
+        blob = zlib.compress(json.dumps(body, separators=(",", ":"), default=str).encode("utf-8"), 6)
+        types = "," + ",".join(sorted({r[1] for r in rows})) + ","
+        self.db.execute("INSERT OR REPLACE INTO refpacks(artifact_id, n, types, data) VALUES(?,?,?,?)",
+                        (artifact_id, len(rows), types, blob))  # fmt: skip
+
+    def iter_refs(self, types: Iterable[str] | None = None) -> Iterator[tuple]:
+        """Every stored reference: (artifact_id, src_uid, type, name, candidates, line, count, props),
+        candidates and props already decoded."""
+        want = set(types) if types else None
+        if self._legacy:
+            for aid, src, rtype, name, cands, line, count, props in self.db.execute(
+                    "SELECT artifact_id, src_uid, type, name, candidates, line, count, props FROM refs"):  # fmt: skip
+                if want is None or rtype in want:
+                    yield aid, src, rtype, name, json.loads(cands) if cands else [], line, count, json.loads(props) if props else {}
+            return
+        q = "SELECT artifact_id, types, data FROM refpacks"
+        for aid, tys, blob in self.db.execute(q).fetchall():
+            if want is not None and not any(f",{t}," in tys for t in want):
+                continue
+            body = json.loads(zlib.decompress(blob))
+            pre = body["p"]
+            for src, rtype, name, cands, line, count, props in body["r"]:
+                if want is None or rtype in want:
+                    yield aid, pre + src, rtype, name, cands or [], line, count, props or {}
+
+    def ref_count(self) -> int:
+        if self._legacy:
+            return int(self.db.execute("SELECT count(*) FROM refs").fetchone()[0])
+        return int(self.db.execute("SELECT coalesce(sum(n), 0) FROM refpacks").fetchone()[0])
+
+    def delete_texts_of(self, sub: str, params: tuple = ()) -> None:
+        """Drop the full-text entries and stored text of the nodes selected by ``sub``."""
+        self.db.execute(f"DELETE FROM fts WHERE rowid IN ({sub})", params)
+        self.db.execute(f"DELETE FROM texts WHERE node_id IN ({sub})", params)
+
     def close(self) -> None:
         self.db.close()
 
@@ -199,7 +306,7 @@ class Store:
         sub = f"SELECT id FROM nodes WHERE {where}"
         self.db.execute(f"DELETE FROM edges WHERE src IN ({sub})", params)
         self.db.execute(f"DELETE FROM edges WHERE dst IN ({sub})", params)
-        self.db.execute(f"DELETE FROM fts WHERE rowid IN ({sub})", params)
+        self.delete_texts_of(sub, params)
         self.db.execute(f"DELETE FROM vectors WHERE node_id IN ({sub})", params)
         self.db.execute(f"DELETE FROM nodes WHERE {where}", params)
         self._uid_cache.clear()
@@ -208,7 +315,7 @@ class Store:
         with self.tx():
             self._delete_nodes_where("artifact_id=?", (artifact_id,))
             self.db.execute("DELETE FROM edges WHERE artifact_id=?", (artifact_id,))
-            self.db.execute("DELETE FROM refs WHERE artifact_id=?", (artifact_id,))
+            self.db.execute("DELETE FROM refpacks WHERE artifact_id=?", (artifact_id,))
             self.db.execute("DELETE FROM artifacts WHERE id=?", (artifact_id,))
 
     def write_extraction(self, source_id: int, path: str, sha: str | None, size: int | None,
@@ -239,19 +346,14 @@ class Store:
                 if s is None:
                     continue
                 if d is None:  # target not stored yet: keep as a ref and bind later
-                    ref_rows.append((aid, e.src, e.type, e.dst.rsplit(":", 1)[-1],
-                                     json.dumps([["u", e.dst, e.confidence]]), e.line, e.count,
-                                     _dumps({"origin": e.origin, **(e.props or {})})))  # fmt: skip
+                    ref_rows.append((e.src, e.type, e.dst.rsplit(":", 1)[-1], [["u", e.dst, e.confidence]],
+                                     e.line, e.count, {"origin": e.origin, **(e.props or {})}))  # fmt: skip
                     continue
                 edge_rows.append((s, d, e.type, e.confidence, e.origin, aid, e.line, e.count, _dumps(e.props)))
             self.add_edges(edge_rows)
             for r in ex.refs:
-                ref_rows.append((aid, r.src, r.type, r.name, json.dumps(r.candidates, separators=(",", ":")),
-                                 r.line, r.count, _dumps(r.props)))  # fmt: skip
-            if ref_rows:
-                self.db.executemany(
-                    "INSERT INTO refs(artifact_id, src_uid, type, name, candidates, line, count, props) "
-                    "VALUES(?,?,?,?,?,?,?,?)", ref_rows)  # fmt: skip
+                ref_rows.append((r.src, r.type, r.name, r.candidates, r.line, r.count, r.props or None))
+            self._put_refpack(aid, ref_rows)
             return aid
 
     # ------------------------------------------------------------------ nodes
@@ -259,7 +361,7 @@ class Store:
         if not recs:
             return {}
         mapping: dict[str, int] = {}
-        rows, fts_rows = [], []
+        rows, fts_rows, text_rows = [], [], []
         for n in recs:
             if n.uid in mapping:  # duplicate uid inside one extraction: first wins
                 continue
@@ -274,6 +376,9 @@ class Store:
                 if extra:
                     toks = f"{toks} {extra}"
             fts_rows.append((nid, n.name, n.qname or "", toks, n.signature or "", n.doc or "", n.body or ""))
+            t = _pack_text(n.signature or "", n.doc or "", n.body or "")
+            if t is not None:
+                text_rows.append((nid, t))
         mapping_ids = {i: u for u, i in mapping.items()}
         cur = self.db.executemany(f"INSERT OR IGNORE INTO nodes({_NODE_COLS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         if cur.rowcount != len(rows):  # uid collision with another artifact: re-read the survivors
@@ -284,9 +389,12 @@ class Store:
                     survivors[uid] = r[0]
             inserted = set(survivors.values())
             fts_rows = [f for f in fts_rows if f[0] in inserted and mapping_ids.get(f[0]) in survivors]
+            keep = {f[0] for f in fts_rows}
+            text_rows = [t for t in text_rows if t[0] in keep]
             mapping = survivors
         self.db.executemany("INSERT INTO fts(rowid, name, qname, tokens, signature, doc, body) VALUES(?,?,?,?,?,?,?)",
                             fts_rows)  # fmt: skip
+        self.db.executemany("INSERT OR REPLACE INTO texts(node_id, data) VALUES(?,?)", text_rows)
         return mapping
 
     def ensure_nodes(self, recs: Iterable[NodeRec], source_id: int | None = None) -> dict[str, int]:
@@ -357,8 +465,11 @@ class Store:
         self.db.execute("UPDATE nodes SET props=? WHERE id=?", (_dumps(cur), node_id))
 
     def text(self, node_id: int) -> tuple[str, str, str]:
-        r = self.db.execute("SELECT signature, doc, body FROM fts WHERE rowid=?", (node_id,)).fetchone()
-        return (r[0] or "", r[1] or "", r[2] or "") if r else ("", "", "")
+        if self._legacy:
+            r = self.db.execute("SELECT signature, doc, body FROM fts WHERE rowid=?", (node_id,)).fetchone()
+            return (r[0] or "", r[1] or "", r[2] or "") if r else ("", "", "")
+        r = self.db.execute("SELECT data FROM texts WHERE node_id=?", (node_id,)).fetchone()
+        return _unpack_text(r[0]) if r else ("", "", "")
 
     def lookup(self, ref: str, kinds: Iterable[str] | None = None, limit: int = 20) -> list[Node]:
         """Resolve a human / agent supplied reference (uid, qualified name,
@@ -381,7 +492,12 @@ class Store:
         if not found:
             add(self.db.execute(sel + "qname=? LIMIT 200", (ref,)), 1)
         if not found and ref.startswith("/") and "." not in ref:  # an AUTOSAR path: /Components/Sensor/Run
-            add(self.db.execute(sel + "qname=? AND lang='arxml' LIMIT 50", (ref.strip("/").replace("/", "."),)), 1)
+            add(self.db.execute(sel + "qname=? AND lang='arxml' ORDER BY path LIMIT 50", (ref.strip("/").replace("/", "."),)), 1)
+        if not found and ".arxml:/" in ref:  # one file's element: app/node1/comstack.arxml:/Com/Com/ComConfig_0
+            fpath, ar = ref.split(".arxml:/", 1)
+            fpath, ar = fpath + ".arxml", "/" + ar
+            add(self.db.execute(sel + "qname=? AND lang='arxml' AND path=? LIMIT 5",
+                                (ar.strip("/").replace("/", "."), fpath)), 1)  # fmt: skip
         # `src/intake.py:upload_meta`, `src/intake.py::Class.method` - a path, then the symbol inside it
         pm = re.match(r"^(?:\./)?([^:\s]+\.\w+):{1,2}([A-Za-z_$][\w$.]*)$", ref)
         if not found and pm:
@@ -478,6 +594,7 @@ class Store:
             "edges": d.execute("SELECT count(*) FROM edges").fetchone()[0],
             "artifacts": d.execute("SELECT count(*) FROM artifacts").fetchone()[0],
             "unresolved_refs": int(self.meta_get("unresolved_refs", "0") or 0),
+            "degraded_files": d.execute("SELECT count(*) FROM nodes WHERE kind='module' AND props LIKE '%\"degraded\"%'").fetchone()[0],
             "nodes_by_kind": dict(d.execute("SELECT kind, count(*) FROM nodes GROUP BY kind ORDER BY 2 DESC").fetchall()),
             "edges_by_type": dict(d.execute("SELECT type, count(*) FROM edges GROUP BY type ORDER BY 2 DESC").fetchall()),
             "edges_by_origin": dict(d.execute("SELECT origin, count(*) FROM edges GROUP BY origin").fetchall()),

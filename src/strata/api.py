@@ -301,11 +301,82 @@ class Strata:
                 "by_depth": dict(sorted(by_depth.items())), "truncated": bool(res["truncated"]) or len(order) > limit,
                 "items": items}  # fmt: skip
 
+    def _call_chains(self, a: int, b: int, max_depth: int, k: int, min_conf: float) -> list[list]:
+        """Shortest call chains from ``a`` to ``b``: each step is a call, or the dispatch from a base method to
+        a method that overrides it (``self.send()`` written against a base class reaching a subclass's ``send``)."""
+        g = self.graph
+        tmask = g.type_mask(["CALLS", "OVERRIDES"])
+        block = self._hub_mask()
+
+        def steps(node: int):
+            for nb, et, cf, fwd in g.neighbors(node, "both", tmask, min_conf):
+                t = g.etypes[et]
+                if (t == "CALLS" and fwd) or (t == "OVERRIDES" and not fwd):
+                    if block is None or not block[nb] or nb == b:
+                        yield nb, t if t == "CALLS" else "OVERRIDDEN_BY", cf
+
+        preds: dict[int, list[tuple[int, str, float]]] = {a: []}
+        frontier, depth = [a], 0
+        while frontier and b not in preds and depth < max_depth:
+            nxt: dict[int, list] = {}
+            for node in frontier:
+                for nb, t, cf in steps(node):
+                    if nb in preds:
+                        continue
+                    nxt.setdefault(nb, []).append((node, t, cf))
+            preds.update(nxt)
+            frontier, depth = list(nxt), depth + 1
+        if b not in preds:
+            return []
+        out: list[list] = []
+
+        def back(node: int, tail: list) -> None:
+            if len(out) >= k:
+                return
+            if node == a:
+                out.append([(a, None, True, 1.0)] + tail)
+                return
+            for p, t, cf in preds[node][:k]:
+                back(p, [(node, t, True, cf)] + tail)
+
+        back(b, [])
+        return out
+
     def paths(self, a: str | int | Node, b: str | int | Node, types: Iterable[str] | None = None, max_depth: int = 6,
-              k: int = 3, direction: str = "both", min_conf: float = 0.0) -> dict:  # fmt: skip
-        """How are two things connected? Up to ``k`` shortest paths."""
+              k: int = 3, direction: str = "both", min_conf: float = 0.0, all_edges: bool = False) -> dict:  # fmt: skip
+        """How are two things connected? By default the shortest call chains from ``a`` to ``b`` (calls, plus
+        dispatch to overriding methods), trying ``b`` to ``a`` when there is none. ``types`` or ``all_edges``
+        searches other relationships (imports, containment, docs, data) instead."""
         na, nb = self.resolve(a), self.resolve(b)
         g = self.graph
+        callable_ends = na.kind in (K.FUNCTION, K.METHOD) and nb.kind in (K.FUNCTION, K.METHOD)
+        if not types and not all_edges and callable_ends:  # (a doc, file, table or column: any relationship)
+            # a call chain is narrow (calls only), so look deeper than the general search: overload chains and
+            # small delegating methods add hops (startService -> startService -> startServiceLocked x3 -> ...)
+            cdepth = max(1, min(max(max_depth, 10), 14))
+            found = self._call_chains(g.idx(na.id), g.idx(nb.id), cdepth, k, min_conf)
+            flipped = False
+            if not found:
+                found = self._call_chains(g.idx(nb.id), g.idx(na.id), cdepth, k, min_conf)
+                flipped = bool(found)
+            need = {g.node_id(s[0]) for p in found for s in p}
+            nodes = self.store.nodes(need)
+            out = []
+            for p in found:
+                conf = 1.0
+                for s in p[1:]:
+                    conf *= s[3]
+                out.append({"length": len(p) - 1, "confidence": round(conf, 3),
+                            "path": self._path_str(g, [(s[0], s[1], s[2]) for s in p], nodes),
+                            "nodes": [self._brief(nodes.get(g.node_id(s[0]))) for s in p]})  # fmt: skip
+            src, dst = (nb, na) if flipped else (na, nb)
+            res = {"from": self._brief(src), "to": self._brief(dst), "kind": "call chain", "paths": out}
+            if flipped:
+                res["note"] = "no call chain in the order asked; these run from the second to the first"
+            if not out:
+                res["note"] = (f"no call chain within {cdepth} calls either way; "
+                               "pass all_edges (CLI --all-edges) to look for any connection")
+            return res
         found = g.paths(g.idx(na.id), g.idx(nb.id), [t.upper() for t in types] if types else _PATH_EDGES,
                         max(1, min(max_depth, 10)), k, direction, min_conf, block=self._hub_mask())  # fmt: skip
         need = {g.node_id(s[0]) for p in found for s in p}
@@ -401,6 +472,30 @@ class Strata:
                 direct.append(entry)
             else:
                 transitive.append(entry)
+        # Tests are what people act on, and a test usually reaches the code through helpers and fixtures
+        # (a test base class, a builder, a fake): look for them well past ``depth``.
+        deep_tests = 0
+        if depth < 12:
+            # (no hub blocking here: fixtures and test base classes are hubs, and they are exactly the way in)
+            res = g.bfs(list(inside) + [int(b) for b in seen_starts if b not in inside], "in", [E.CALLS, E.INSTANTIATES],
+                        12, min_conf, block=None)
+            cand = [int(i) for i in res["order"] if int(res["depth"][int(i)]) > 0 and int(i) not in reached and int(i) not in inside]
+            cnodes = self.store.nodes({g.node_id(i) for i in cand})
+            for i in cand:
+                nd = cnodes.get(g.node_id(i))
+                if nd is None or not (nd.props.get("is_test") or nd.props.get("in_test_file")):
+                    continue
+                p = g.path_to(res, i)
+                reached[i] = (int(res["depth"][i]), float(res["pconf"][i]), p, None)
+                for st in p:
+                    if g.node_id(st[0]) not in pnodes:
+                        pn = self.store.node(g.node_id(st[0]))
+                        if pn is not None:
+                            pnodes[pn.id] = pn
+                tests.append((i, nd, int(res["depth"][i]), float(res["pconf"][i])))
+                if nd.path:
+                    files[nd.path] += 1
+                deep_tests += 1
         for lst in (direct, transitive, tests):
             lst.sort(key=lambda e: (e[2], -e[3]))
 
@@ -443,13 +538,24 @@ class Strata:
                     on = self.store.node(oid)
                     if on and on.path and on.path not in files:
                         cochange.append({"path": on.path, "coupling": round(conf, 2), "commits_together": cnt})
+        _tf: dict[str, list] = {}
+        for _i, nd, d, _c in tests:
+            if nd.path:
+                e = _tf.setdefault(nd.path, [d, 0])
+                e[0] = min(e[0], d)
+                e[1] += 1
         out: dict[str, Any] = {
             "target": self._brief(n),
             "summary": {"direct": len(direct), "transitive": len(transitive), "tests": len(tests),
+                        "test_files": len({nd.path for _i, nd, _d, _c in tests if nd.path}),
+                        "tests_found_past_depth": deep_tests,
                         "files": len(files), "docs": len(docs), "max_depth": depth, "min_confidence": min_conf},
             "direct_dependents": render(direct, limit),
             "transitive_dependents": render(transitive, limit),
             "tests_to_run": render(tests, limit),
+            # every test file, nearest first: what a person passes to the test runner
+            "test_files": [{"path": f, "tests": c, "distance": dmin} for f, (dmin, c) in
+                           sorted(_tf.items(), key=lambda kv: (kv[1][0], kv[0]))],
             "files": [{"path": p, "affected_symbols": c} for p, c in files.most_common(25)],
             "docs_to_review": docs,
             "historically_coupled_files": cochange,
