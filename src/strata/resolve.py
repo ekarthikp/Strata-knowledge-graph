@@ -25,6 +25,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Any, Iterable
 
+from .textutil import gc_paused
 from .model import E, K, NodeRec
 from .store import Store
 
@@ -1534,6 +1535,10 @@ class Resolver:
             cur[1] += count
 
     def run(self) -> dict[str, Any]:
+        with gc_paused():
+            return self._run()
+
+    def _run(self) -> dict[str, Any]:
         t0 = time.time()
         stats: Counter = Counter()
         with self.s.tx():
@@ -1541,8 +1546,14 @@ class Resolver:
             self._load()
             self.oracle_hits = 0
             self._out: dict[tuple, list] = {}
-            for phase in _PHASES:
-                for _aid, src_uid, rtype, name, cands, line, count, props in self.s.iter_refs(phase):
+            # every packed reference block is unpacked once and its rows sorted into phases (unpacking per phase
+            # read most blocks two or three times: 4 s of a 7.7 s resolve on AOSP); order within a phase is unchanged
+            phase_of = {t: i for i, ph in enumerate(_PHASES) for t in ph}
+            buckets: list[list[tuple]] = [[] for _ in _PHASES]
+            for ref in self.s.iter_refs(phase_of):
+                buckets[phase_of[ref[2]]].append(ref)
+            for bucket in buckets:
+                for _aid, src_uid, rtype, name, cands, line, count, props in bucket:
                     src = self.uid2id.get(src_uid)
                     if src is None:
                         continue

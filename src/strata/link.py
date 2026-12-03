@@ -26,7 +26,7 @@ from typing import Any
 from .extract.sql import analyze_sql
 from .model import E, K, NodeRec
 from .store import Store
-from .textutil import is_distinctive_identifier
+from .textutil import is_distinctive_identifier, gc_paused
 
 _LINK_TYPES = (E.MENTIONS, E.DOCUMENTS, E.LINKS_TO, E.DERIVES_FROM, E.FOREIGN_KEY, "T_READS", "T_WRITES",
                "LINEAGE", "COL_LINEAGE", "SQL", "STR")  # fmt: skip
@@ -227,6 +227,10 @@ class Linker:
 
     # ----------------------------------------------------------------- run
     def run(self) -> dict[str, Any]:
+        with gc_paused():
+            return self._run()
+
+    def _run(self) -> dict[str, Any]:
         t0 = time.time()
         stats: Counter = Counter()
         with self.s.tx():
