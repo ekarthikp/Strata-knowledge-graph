@@ -183,6 +183,10 @@ class Strata:
         """Who calls ``ref`` (to ``depth`` hops), plus a scan of the source text for call sites the graph did not bind."""
         return self.structure.callers(ref, depth, min_conf, tests, check)
 
+    def callees(self, ref: str, depth: int = 1, min_conf: float = 0.0, tests: bool = True) -> dict:
+        """What ``ref`` calls or constructs (to ``depth`` hops); calls into outside code listed apart."""
+        return self.structure.callees(ref, depth, min_conf, tests)
+
     def refs(self, name: str, limit: int = 300) -> dict:
         """Every textual occurrence of ``name`` with the symbol it sits in: grep, already attributed."""
         return self.structure.refs(name, limit)

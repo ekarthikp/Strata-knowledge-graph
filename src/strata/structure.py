@@ -392,10 +392,53 @@ class Structure:
                 "scanned_all_files": complete}  # fmt: skip
 
     # ------------------------------------------------------------------- refs
+    # ---------------------------------------------------------------- callees
+    def callees(self, ref: str, depth: int = 1, min_conf: float = 0.0, tests: bool = True) -> dict:
+        """What a function calls (or constructs), to ``depth`` hops; outside code (stdlib, packages) listed apart."""
+        kg = self.kg
+        target = kg.resolve(ref, kinds=[K.FUNCTION, K.METHOD, K.CLASS, K.INTERFACE]) if isinstance(ref, str) else kg.resolve(ref)
+        seen = {target.id}
+        frontier = {target.id: target}
+        items: list[dict] = []
+        outside: dict[str, int] = {}
+        for d in range(1, max(1, min(depth, 4)) + 1):
+            if not frontier:
+                break
+            marks = ",".join("?" * len(frontier))
+            rows = self.db.execute(
+                f"SELECT src, dst, max(confidence), group_concat(DISTINCT line) FROM edges WHERE src IN ({marks}) "
+                f"AND type IN ('CALLS','INSTANTIATES') AND confidence>=? GROUP BY src, dst", (*frontier, min_conf)).fetchall()  # fmt: skip
+            nodes = kg.store.nodes({r[1] for r in rows})
+            nxt: dict[int, Node] = {}
+            for src, dst, conf, lines in sorted(rows, key=lambda r: (nodes[r[1]].path or "~", nodes[r[1]].start_line or 0)
+                                                 if r[1] in nodes else ("~", 0)):  # fmt: skip
+                n = nodes.get(dst)
+                if n is None or dst in seen or (not tests and is_test(n)):
+                    continue
+                seen.add(dst)
+                if n.kind in (K.EXTERNAL, K.PACKAGE) or not n.path:
+                    if d == 1:
+                        outside[n.qname or n.name] = outside.get(n.qname or n.name, 0) + 1
+                    continue
+                at = sorted({int(x) for x in str(lines or "").split(",") if x.strip().isdigit()})
+                items.append({"id": dst, "path": n.path, "line": n.start_line, "symbol": qual(n), "kind": n.kind,
+                              "confidence": round(conf, 2), "depth": d, "via": qual(frontier[src]) if d > 1 else None,
+                              "called_at": at, "test": is_test(n)})  # fmt: skip
+                if n.kind in (K.FUNCTION, K.METHOD):
+                    nxt[dst] = n
+            frontier = nxt
+        return {"target": target, "callees": items, "outside": sorted(outside), "depth": depth}
+
     def refs(self, name: str, limit: int = 300) -> dict:
         """Every textual occurrence of a name, each with the symbol it is inside and what the graph binds it to."""
         hits, complete = self.mentions(name, None)
-        defs = {r[0]: r[1] for r in self.db.execute("SELECT id, coalesce(qname, name) FROM nodes WHERE name=?", (name,))}
+        # a qualified name (`E.SAME_AS`, `Class::attr`) is looked up by its last part, keeping the definitions it names
+        parts = [p for p in re.split(r"::|\.", name) if p]
+        short = parts[-1] if parts else name
+        defs = {r[0]: r[1] for r in self.db.execute("SELECT id, coalesce(qname, name) FROM nodes WHERE name=?", (short,))}
+        if len(parts) > 1:
+            want = ".".join(parts)
+            defs = {i: q for i, q in defs.items() if q == want or q.replace("::", ".").endswith("." + want)}
         rows = []
         for sid, path, line, text, where in hits[:limit]:
             kind = self.classify(name, text, _cfam(path)) if where == "code" else where
@@ -523,6 +566,24 @@ def _check_block(name: str, c: dict, what: str = "the direct callers above") -> 
     if not c["unbound"]:
         out.append(f"  => a grep for `{name}` returns exactly these lines; nothing is left to look up.")
     return out
+
+
+def render_callees(d: dict) -> str:
+    t: Node = d["target"]
+    first = [it for it in d["callees"] if it["depth"] == 1]
+    out = [f"{_head(t)} calls {len(first)} function{'s' if len(first) != 1 else ''} in the code base"
+           + (f" and {len(d['outside'])} outside it" if d["outside"] else "")]  # fmt: skip
+    for it in first:
+        at = it.get("called_at") or []
+        out.append(_line(it) + (f"   (called at line {at[0]})" if at else ""))
+    for depth in sorted({it["depth"] for it in d["callees"]} - {1}):
+        level = [it for it in d["callees"] if it["depth"] == depth]
+        out.append(f"{len(level)} more at {depth} hops (what the above call)")
+        out += [_line(it) + f"  <- {it['via']}" for it in level]
+    if d["outside"]:
+        out.append("outside the code base: " + ", ".join(d["outside"][:40]) + (" ..." if len(d["outside"]) > 40 else ""))
+    out.append("(calls on values of unknown type are not linked: strata show <ref> has the source)")
+    return "\n".join(out)
 
 
 def render_callers(d: dict) -> str:
@@ -1123,4 +1184,28 @@ def render_tests(d: dict) -> str:
     out = [f"{len(tf)} test file{'s' if len(tf) != 1 else ''} exercise {names}  (nearest first; distance = calls between "
            "the test and the code):"]
     out += [f"{t['path']}  ({t['tests']} test{'s' if t['tests'] != 1 else ''}, {t['distance']})" for t in tf]
+    return "\n".join(out)
+
+
+def render_architecture(d: dict) -> str:
+    """The components as a short text map: what each holds, its key symbols, and what it depends on."""
+    comps = d.get("components", [])
+    out = [f"{d.get('files', 0)} files in {len(comps) + int(d.get('more_components') or 0)} components "
+           f"({d.get('method', 'community detection')}; a map, not a verified design)"]  # fmt: skip
+    for c in comps:
+        coh = f", cohesion {c['cohesion']}" if c.get("cohesion") is not None else ""
+        out.append(f"[{c['id']}] {c['label']}  ({c['files']} files{coh})")
+        if c.get("main_files"):
+            out.append("    files:   " + ", ".join(c["main_files"][:5]))
+        if c.get("key_symbols"):
+            out.append("    symbols: " + ", ".join(k["name"].rsplit(".", 2)[-2] + "." + k["name"].rsplit(".", 1)[-1]
+                                               if k["name"].count(".") > 1 else k["name"] for k in c["key_symbols"][:5]))  # fmt: skip
+        if c.get("depends_on"):
+            out.append("    uses:    " + ", ".join(f"{x['component']} ({x['references']})" for x in c["depends_on"][:4]))
+    if d.get("more_components"):
+        out.append(f"... {d['more_components']} smaller components (--top to show more)")
+    if d.get("ungrouped_files"):
+        n = d["ungrouped_files"] if isinstance(d["ungrouped_files"], int) else len(d["ungrouped_files"])
+        out.append(f"{n} files belong to no component")
+    out.append("(--json for keywords, users and every number)")
     return "\n".join(out)

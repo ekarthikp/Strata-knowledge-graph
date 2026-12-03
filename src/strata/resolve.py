@@ -73,6 +73,13 @@ def _family(lang: str | None) -> str:
     return _FAMILY.get(lang or "", lang or "")
 
 
+# outside classes whose names are lower case (most are capitalised, which is how a class is told from a function)
+_LOWER_CLASSES = frozenset({
+    "collections.defaultdict", "collections.deque", "numpy.ndarray", "numpy.matrix", "numpy.dtype", "numpy.generic",
+    "datetime.date", "datetime.datetime", "datetime.time", "datetime.timedelta", "datetime.timezone", "array.array",
+    "threading.local", "sys.stdout", "sys.stderr", "sys.stdin"})
+
+
 class Resolver:
     def __init__(self, store: Store, sample_size: int = 0, use_oracle: bool = True):
         self.s = store
@@ -126,7 +133,10 @@ class Resolver:
         self.ar_frags: dict[int, list[int]] = {}
         self.ar_dest: dict[str, str] = {}
         q = (f"SELECT id, uid, kind, name, qname, source_id, path, lang, props, start_line, end_line FROM nodes "
-             f"WHERE kind IN ({','.join('?' * len(_CODE_KINDS))})")  # fmt: skip
+             f"WHERE kind IN ({','.join('?' * len(_CODE_KINDS))}) "
+             # path order, not write order: where two candidates tie, the choice must not depend on which file
+             # happened to be written first (incremental re-indexing and sharded indexing both change that)
+             "ORDER BY path, id")  # fmt: skip
         for nid, uid, kind, name, qname, sid, path, lang, props, sl, el in self.db.execute(q, _CODE_KINDS):
             self.kind[nid] = kind
             if sl is not None:
@@ -731,6 +741,11 @@ class Resolver:
                 tref, _, tail = value.rpartition("::")
                 cid = self._type(tref)
                 if cid is None:
+                    # a member of an outside class's instance (`requests.Session().get`, `x: np.ndarray`) is that
+                    # class's member; one of what an outside *function* returns (`json.loads(s).get`) is unknown -
+                    # not a thing called `json.loads.get`
+                    if not (tref.rsplit(".", 1)[-1][:1].isupper() or tref in _LOWER_CLASSES):
+                        continue
                     if "::" not in tref and tref.split(".", 1)[0] not in self.py_roots and self._q(tref) is None:
                         return [(("ext", f"{tref}.{tail}"), conf * 0.8, False)]
                     continue

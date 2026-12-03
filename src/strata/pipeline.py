@@ -35,6 +35,10 @@ from . import gitsrc
 from .extract.base import FileCtx
 from .extract.lake import LAKE_EXTRACTORS, detect_tables
 from .model import E, EdgeRec, Extraction, K, NodeRec
+from .shard import DEFAULT_SHARD_FILES, SHARD_MIN_FILES, folder_of
+from .shard import merge as shard_merge
+from .shard import plan as shard_plan
+from .shard import stage as shard_stage
 from .store import Store
 
 IGNORE_DIRS = {
@@ -311,6 +315,10 @@ class Indexer:
             sizes[p] = (size, mt)
             tasks.append((key, name, root, p, self.options, old[1] if old else None, size, mt))
         self.log(f"{name}: {len(plain)} files, {len(tasks)} to examine, {len(tables)} lake tables")
+        mode = str(self.options.get("shard") or "auto")
+        if tasks and not remote and self.workers > 1 and (mode == "on" or (mode == "auto" and len(tasks) >= SHARD_MIN_FILES)):
+            self._index_sharded(tasks, sid, name, root, root_uid, rep, told)
+            tasks = []
         if tasks:
             use_pool = self.workers > 1 and len(tasks) >= 24 and not remote
             done: set[str] = set()
@@ -364,6 +372,91 @@ class Indexer:
                 if hx.error:
                     self.log(f"  ! history: {hx.error[:160]}")
         return rep
+
+    def _index_sharded(self, tasks: list[tuple], sid: int, name: str, root: str, root_uid: str,
+                       rep: dict[str, Any], told: set[str]) -> None:  # fmt: skip
+        """Parse and write folder groups in parallel, one staging database each, then copy them in."""
+        import tempfile
+        from concurrent.futures import as_completed
+
+        s = self.store
+        by_path = {t[3]: t for t in tasks}
+        cap = int(self.options.get("shard_files") or DEFAULT_SHARD_FILES)
+        size = max(1, min(cap, -(-len(tasks) // (self.workers * 2))))  # about two shards per worker, so none idles
+        groups = shard_plan([t[3] for t in tasks], size)
+        base = os.path.dirname(os.path.abspath(s.path)) if s.path != ":memory:" else None
+        tmp = tempfile.mkdtemp(prefix="strata-shards-", dir=base)
+        jobs = [(os.path.join(tmp, f"{i:04d}.db"), name, root, [by_path[p] for p in g]) for i, g in enumerate(groups)]
+        self.log(f"  {len(groups)} shards of up to {max(len(g) for g in groups)} files, {min(self.workers, len(jobs))} at a time")
+        contains = folder_of(name, root_uid)
+        t0, n = time.time(), 0
+        spent = {"parse": 0.0, "merge": 0.0}
+
+        def take(out: dict[str, Any]) -> None:
+            nonlocal n
+            for relpath, mt in out["unchanged"]:
+                rep["unchanged"] += 1
+                old = s.db.execute("SELECT id, mtime_ns FROM artifacts WHERE source_id=? AND path=?", (sid, relpath)).fetchone()
+                if old and old[1] != mt:
+                    s.touch_artifact(old[0], mt)
+            for relpath, err in out["errors"]:
+                rep["errors"] += 1
+                self.log(f"  ! {relpath}: {err[:160]}")
+            for _relpath, extractor, why in out["degraded"]:
+                rep["degraded"] += 1
+                lang = extractor.split(":", 1)[-1]
+                rep.setdefault("degraded_by", {})[lang] = rep.get("degraded_by", {}).get(lang, 0) + 1
+                if why not in told:
+                    told.add(why)
+                    self.log(f"  ! WARNING: {why}")
+            tm = time.time()
+            rep["indexed"] += shard_merge(s, sid, out["path"], contains)
+            spent["merge"] += time.time() - tm
+            spent["parse"] += out.get("seconds", 0.0)
+            n += len(out["written"]) + len(out["unchanged"])
+            self.log(f"  {n} files  ({n / max(time.time() - t0, 1e-6):.0f}/s)")
+
+        # shards are copied in plan order (a finished one waits for those before it): row ids then follow the
+        # listing order exactly as with one writer
+        done: set[str] = set()
+        ready: dict[str, dict[str, Any]] = {}
+        nxt = 0
+
+        def flush() -> None:
+            nonlocal nxt
+            while nxt < len(jobs) and jobs[nxt][0] in ready:
+                take(ready.pop(jobs[nxt][0]))
+                done.add(jobs[nxt][0])
+                nxt += 1
+
+        try:
+            with ProcessPoolExecutor(max_workers=min(self.workers, len(jobs)), mp_context=_pool_context()) as pool:
+                for fut in as_completed([pool.submit(shard_stage, j) for j in jobs]):
+                    out = fut.result()
+                    ready[out["path"]] = out
+                    flush()
+        except BrokenProcessPool:
+            self.log("  ! shard pool failed; continuing in-process")
+            for j in jobs[nxt:]:
+                if j[0] not in done:
+                    ready[j[0]] = ready.get(j[0]) or shard_stage(j)
+                    flush()
+        finally:
+            for f in os.listdir(tmp):
+                try:
+                    os.remove(os.path.join(tmp, f))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(tmp)
+            except OSError:
+                pass
+        rep["shards"] = len(groups)
+        wall = time.time() - t0
+        rep["shard_seconds"] = {"wall": round(wall, 2), "parse_total": round(spent["parse"], 2), "merge": round(spent["merge"], 2)}
+        # merging runs in this process while later shards parse: on many cores it is the part that does not shrink
+        self.log(f"  sharded pass {wall:.1f}s: parsing {spent['parse']:.1f}s summed over the shard processes, "
+                 f"merging {spent['merge']:.1f}s in this one")
 
     def _drain(self, results, sizes, store_result) -> None:
         batch = []

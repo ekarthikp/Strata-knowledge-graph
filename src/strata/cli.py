@@ -39,6 +39,10 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--ref", help="git branch / tag to check out (remote URLs)")
     a.add_argument("--depth", type=int, help="shallow clone depth (remote URLs)")
     a.add_argument("--workers", type=int, help="parser processes (default: CPU count, max 8)")
+    a.add_argument("--shard", choices=("auto", "on", "off"), default="auto",
+                   help="parse and write runs of folders in parallel, one staging database each, then merge them "
+                        "(auto: when at least 200 files need parsing; the graph is the same either way)")
+    a.add_argument("--shard-files", type=int, metavar="N", help="most files in one shard (default: the files split about two shards per worker, at most 2000)")
     a.add_argument("--include", action="append", help="glob of paths to include (repeatable)")
     a.add_argument("--exclude", action="append", help="glob of paths to exclude (repeatable)")
     a.add_argument("--no-gitignore", action="store_true", help="index files even if git ignores them")
@@ -85,6 +89,13 @@ def _parser() -> argparse.ArgumentParser:
     a = sub.add_parser("callers", help="who calls a function / constructs a class, checked against the source text")
     a.add_argument("ref", help="name, Class.method, dotted name, or path/file.py:name")
     a.add_argument("--depth", type=int, default=1, help="2 = also the callers of the callers")
+    a.add_argument("--no-tests", action="store_true")
+    a.add_argument("--min-conf", type=float, default=0.0)
+    a.add_argument("--json", action="store_true")
+
+    a = sub.add_parser("callees", help="what a function calls or constructs (callers in the other direction)")
+    a.add_argument("ref", help="name, Class.method, dotted name, or path/file.py:name")
+    a.add_argument("--depth", type=int, default=1, help="2 = also what those call")
     a.add_argument("--no-tests", action="store_true")
     a.add_argument("--min-conf", type=float, default=0.0)
     a.add_argument("--json", action="store_true")
@@ -156,6 +167,7 @@ def _parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser("architecture", help="components of the code base and their dependencies")
     a.add_argument("-n", "--top", type=int, default=12)
+    a.add_argument("--json", action="store_true", help="the full record instead of the text map")
 
     a = sub.add_parser("eval", help="commit-replay localisation benchmark over the indexed git history")
     a.add_argument("--source")
@@ -200,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "index":
             log = (lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr))
             options = {k: v for k, v in (("no_samples", args.no_samples), ("no_vectors", args.no_vectors),
-                                         ("embedder", args.embedder), ("sql_dialect", args.sql_dialect)) if v}  # fmt: skip
+                                         ("embedder", args.embedder), ("sql_dialect", args.sql_dialect),
+                                         ("shard", args.shard), ("shard_files", args.shard_files)) if v}  # fmt: skip
             t0 = time.time()
             reps = kg.index(*args.uris, log=log, workers=args.workers, options=options,
                             name=args.name if len(args.uris) == 1 else None, history=not args.no_history,
@@ -253,6 +266,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "callers":
             res = kg.callers(args.ref, args.depth, args.min_conf, tests=not args.no_tests)
             _print(_plain(res)) if args.json else print(structure.render_callers(res))
+        elif args.cmd == "callees":
+            res = kg.callees(args.ref, args.depth, args.min_conf, tests=not args.no_tests)
+            _print(_plain(res)) if args.json else print(structure.render_callees(res))
         elif args.cmd == "refs":
             res = kg.refs(args.name, args.limit)
             _print(res) if args.json else print(structure.render_refs(res))
@@ -299,7 +315,8 @@ def main(argv: list[str] | None = None) -> int:
                 syms = ", ".join(x["name"] for x in r["symbols"][:3])
                 print(f"{r['score']:.3f}  {r['path']}" + (f"   ({syms})" if syms else ""))
         elif args.cmd == "architecture":
-            _print(kg.architecture(args.top))
+            res = kg.architecture(args.top)
+            _print(res) if args.json else print(structure.render_architecture(res))
         elif args.cmd == "eval":
             from .evals import localization_eval
 

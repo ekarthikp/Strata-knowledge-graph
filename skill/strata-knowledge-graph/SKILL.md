@@ -64,11 +64,12 @@ Follow this order. Stop as soon as you have what the task needs.
 | Orient | `strata overview` | sources, languages, main areas, most central symbols, entry points, tables, documents. Once per session. |
 | Find | `strata search "<name or description>"` | exact identifiers and natural-language descriptions both work |
 | Locate | `strata locate "<issue or task text>"` | rank the files and symbols most likely to need attention |
-| Map | `strata architecture` | components recovered from real dependencies, with key symbols and who depends on whom |
+| Map | `strata architecture` | components recovered from real dependencies, as a short text map: main files, key symbols, what each uses (`--json` for every number) |
 | Gather | `strata context "<task>" --budget 4000` | ranked source code, signatures and doc passages for a task, with the edges between them |
 | Inspect | `strata show <ref>` | location, signature, docstring, source, relations |
 | Who calls it | `strata callers <ref>` (`--depth 2` for callers of callers) | one line per caller, `path:lines  Enclosing.function`, then a text check: the grep for that name, already run, with every matching line accounted for (calls inside the listed callers, calls the graph did not link, imports, uses as a value, look-alikes). Read the check instead of grepping the name again: a grep returns exactly those lines. Only the lines it lists under "NOT linked" or "uses as a value" can hold something the caller list does not. |
-| Where is a name used | `strata refs <name>` | every occurrence, already attributed to its function and labelled call / import / definition / mention. Use it instead of grep plus reading files to see what each hit is inside. |
+| What it calls | `strata callees <ref>` (`--depth 2` for what those call) | one line per function it calls in the code base, `path:line  Class.function` with the line of the call, then the calls into outside code by name |
+| Where is a name used | `strata refs <name>` (also `Class.ATTR`) | every occurrence, already attributed to its function and labelled call / import / definition / mention. Use it instead of grep plus reading files to see what each hit is inside. |
 | What is at a line | `strata where path/file.py:120 other.py:44` | the function or class each location is inside |
 | Who touches a table | `strata users <table>` | functions whose SQL reads or writes it, then any other code that mentions it |
 | How files are connected | `strata connections <file>` / `strata connections <file> <other>` | one file: the files it uses and the files that use it, with the line behind each link (calls, includes, a header declaring a function, shared tables, AUTOSAR ports). Two files: the links in both directions, or the shortest chain of files that joins them, and what both depend on |
@@ -173,7 +174,7 @@ strata mcp-config                      # prints the JSON entry with the absolute
 claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 ```
 
-The server exposes the same operations as tools: `kg_overview`, `kg_architecture`, `kg_schema`, `kg_search`, `kg_locate`, `kg_node`, `kg_callers`, `kg_refs`, `kg_where`, `kg_table_users`, `kg_connections`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_tests`, `kg_values`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
+The server exposes the same operations as tools: `kg_overview`, `kg_architecture`, `kg_schema`, `kg_search`, `kg_locate`, `kg_node`, `kg_callers`, `kg_callees`, `kg_refs`, `kg_where`, `kg_table_users`, `kg_connections`, `kg_neighbors`, `kg_traverse`, `kg_paths`, `kg_impact`, `kg_tests`, `kg_values`, `kg_context`, `kg_query`, `kg_refresh`. Use `strata serve --read-only` to drop `kg_refresh`. If these tools are already present in the session, call them instead of the CLI.
 
 ## 7. Other operations
 

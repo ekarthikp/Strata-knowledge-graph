@@ -84,6 +84,7 @@ claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 | `kg_search` | exact symbol lookup + BM25 + vectors, ranked with graph importance |
 | `kg_node` | location, signature, docstring, source, grouped relations |
 | `kg_connections` | how a file is connected to other files (calls, includes, declarations, shared tables, AUTOSAR ports), with the line behind each link; for two files, the links between them or the chain of files that joins them |
+| `kg_callees` | what a function calls: one line per callee with the line of the call, then the calls into outside code |
 | `kg_neighbors` | callers, callees, subclasses, readers of a table |
 | `kg_traverse` | multi-hop closure; each result carries the path that reached it |
 | `kg_paths` | between two functions: call chains, through overrides in both directions (`all_edges` for any edge type); otherwise k shortest paths between two things, across domains |
@@ -103,6 +104,7 @@ claude mcp add strata -- strata serve --db /abs/path/.strata/graph.db
 ```bash
 strata map -o map.html                             # a page: where to start reading, how the parts fit, what to do first
 strata callers src/intake.py:upload_meta --depth 2  # who calls it: one line per caller, then a text check
+strata callees src/intake.py:upload_meta            # what it calls, in the code base and outside it
 strata refs upload_meta                            # every occurrence, attributed to its function (grep, labelled)
 strata where api/jobs.py:263 tests/test_x.py:44    # which function each line is inside
 strata users document_jobs                         # functions whose SQL touches a table
@@ -267,6 +269,19 @@ kg.index(".", "s3://lake/warehouse")
 kg.impact("shop.db.Database.execute", depth=4)["tests_to_run"]
 ```
 
+### Indexing big trees in shards
+
+When at least 200 files need parsing, `strata index` splits them into shards: runs of neighbouring folders,
+about two per worker process and at most 2,000 files each (`--shard-files`). Each shard is parsed and written by its own process into its own
+staging database, so packing, compression and tokenising run in parallel instead of in one writer. The main
+process copies each one into the graph with a few `INSERT ... SELECT` statements and deletes it. Shards are
+copied in listing order, so rows get the ids one writer would have given them, and the graph is the same graph:
+on 890k lines of AOSP every node, edge, text, reference and full-text score matched an unsharded build, while
+indexing took 30 s instead of 45 s on a 2-core machine. The log splits the time: there, parsing was 40 s of CPU
+spread over the shard processes, merging 3.4 s and resolving 7 s. Parsing shrinks with more cores; merging and
+resolving do not, so at 8 - 16 cores they become most of the run. `--shard on|off` forces it either way. Edges
+between shards are kept as references and bound by the resolver, which still runs over the whole graph.
+
 ## Query language
 
 A read-only Cypher subset: labels (kinds, and groups such as `:symbol`, `:callable`, `:doc`, `:data`, `:test`), property maps, typed / directed / undirected relationships, variable-length paths `*m..n`, path variables, `WHERE` with `AND / OR / NOT`, comparisons, `=~`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IS NULL`, and `RETURN` with `DISTINCT`, `count / collect / min / max / sum / avg`, `ORDER BY`, `SKIP`, `LIMIT`.
@@ -375,7 +390,7 @@ Other honest details: ranking settings were chosen on 62 tasks from 8 repositori
 - **ARXML support was built from the AUTOSAR schema's conventions and tested on small models**: a model written for the tests, the sample files of the open-source `autosarfactory` library (16 files) and the ECU configurations of TOPPERS a-comstack and ATK2 (19 files, up to 8,000 lines, 5,400 parameter values). No production ECU extract was available, so behaviour and speed on files of hundreds of megabytes are untested. Connectors are recorded between the ports of component *types*: two instances of one type share those edges. `Rte_` calls are matched to ports by name, using the component whose runnable symbol is defined in the same C file.
 - **No-model localisation tops out near 50% top-1 on SWE-bench Lite.** That is embedding-retriever territory, well short of LLM agents (77%+). Use `locate` to hand an agent its starting points, not as the final answer.
 - **SCIP was exercised with scip-typescript and scip-python only.** The reader handles the format generally, but other indexers are untested. A Python index built in an environment where the project is also *installed* reports in-repo symbols as external; Strata maps those back, which worked on Flask and may not on every layout.
-- **Global passes re-run on every change.** Parsing is incremental, but symbol resolution and linking are recomputed over all references (4 – 6 s on Django). Fine per commit, slow per keystroke.
+- **Global passes re-run on every change.** Parsing is incremental (and sharded on big trees), but symbol resolution and linking are recomputed over all references (4 – 6 s on Django, about 10 s on 890k lines of AOSP). Fine per commit, slow per keystroke. Sharding does not shrink the graph: it is one database to query, the same size as before.
 - **No semantic search unless you bring a model.** Search is exact symbol lookup plus BM25. The built-in feature-hashing embedder measurably added nothing over BM25, so its vectors are no longer built (`--embedder hash` still does). Plug in a real model with `--embedder st:<model>` or `--embedder module:function`; I could not download a model in my test environment, so that path is unexercised.
 - **Single-node storage.** One SQLite file with an in-memory CSR snapshot for traversal. The file is about three times the size of the source it indexes (references packed per file, text stored once and compressed, a full-text index that keeps no copy of the text): 133 MB for 890k lines (45 MB) of AOSP Java and C++, down from 313 MB; 137 MB for Django. A graph built by an earlier version is upgraded in place the first time it is opened for writing (312 MB to 155 MB on AOSP, its vectors kept), and served as it is when opened read-only. It was exercised to 90k nodes / 334k edges; it is not a clustered database and makes no attempt to be one. `strata export` moves the graph into Neo4j or anything else.
 - **Object stores and non-SQLite databases** go through fsspec and SQLAlchemy and were tested against fsspec's in-memory filesystem and SQLite URLs only. I had no S3 bucket or Postgres to point at.

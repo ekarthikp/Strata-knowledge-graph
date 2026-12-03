@@ -136,6 +136,15 @@ class Linker:
             self.data_tables[src].append(dst)
 
     # ------------------------------------------------------------- helpers
+    def _pair(self, a: int, b: int) -> tuple[int, int]:
+        """A symmetric link's direction, by uid: row ids depend on the order files were written in."""
+        cache = self.__dict__.setdefault("_uids", {})
+        for i in (a, b):
+            if i not in cache:
+                r = self.db.execute("SELECT uid FROM nodes WHERE id=?", (i,)).fetchone()
+                cache[i] = r[0] if r else ""
+        return (a, b) if (cache[a], a) <= (cache[b], b) else (b, a)
+
     def _put(self, src: int, dst: Any, etype: str, conf: float, line: int | None = None, count: int = 1,
              origin: str = "inferred", props: dict | None = None) -> None:  # fmt: skip
         if src == dst or conf <= 0:
@@ -421,7 +430,7 @@ class Linker:
                         conf, props = min(0.95, 0.6 + 0.35 * ov * 2), {"basis": "name+values", "overlap": round(ov, 3)}
                     else:
                         continue  # same name but disjoint values: not joinable
-                    self._put(min(a, b), max(a, b), E.JOINABLE, conf, props=props)
+                    self._put(*self._pair(a, b), E.JOINABLE, conf, props=props)
                     stats["linked:JOINABLE"] += 1
         # naming convention: orders.customer_id -> customers.id
         pk_of: dict[int, int] = {}
@@ -467,7 +476,7 @@ class Linker:
                         conf = 0.5 + 0.45 * jac
                     else:
                         conf = 0.5
-                    self._put(min(a, b), max(a, b), E.SAME_AS, conf, props={"basis": "name+columns"})
+                    self._put(*self._pair(a, b), E.SAME_AS, conf, props={"basis": "name+columns"})
                     stats["linked:SAME_AS"] += 1
 
     def _flush(self) -> int:

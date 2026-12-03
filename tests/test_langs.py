@@ -546,3 +546,39 @@ def test_compact_store_and_v1_migration(tmp_path):
     assert "refs" not in names and st.text(1) == ("def f()", "Doc.", "return g()")
     assert [r[1:4] for r in st.iter_refs()] == [("s:a.py::f", "CALLS", "g")]
     assert st.db.execute("SELECT rowid FROM fts WHERE fts MATCH 'doc'").fetchall() == [(1,)]
+
+
+def test_callees_qualified_refs_and_no_phantom_externals(tmp_path):
+    from strata import structure
+
+    kg = build(tmp_path, {
+        "pkg/model.py": """
+            import json
+            import requests
+
+            class E:
+                SAME_AS = "SAME_AS"
+
+            def helper(x):
+                return x
+
+            def run(s):
+                d = json.loads(s).get("k")
+                r = requests.Session().get("u")
+                return helper(d), E.SAME_AS, r
+            """,
+        "pkg/other.py": "from pkg.model import E\n\nKIND = E.SAME_AS\n",
+    })
+    c = kg.callees("pkg.model.run")
+    assert [it["symbol"] for it in c["callees"]] == ["helper"]
+    assert "json.loads" in c["outside"]
+    text = structure.render_callees(c)
+    assert "helper" in text and "outside the code base" in text
+    exts = {r[0] for r in kg.store.db.execute("SELECT qname FROM nodes WHERE kind='external'")}
+    assert "json.loads.get" not in exts                      # member of an unknown return value: not invented
+    assert "requests.Session.get" in exts                    # member of an outside class's instance: kept
+    r = kg.refs("E.SAME_AS")
+    assert len(r["definitions"]) == 1 and r["definitions"][0].endswith("E.SAME_AS") and r["total"] >= 2
+    assert "SAME_AS" in structure.render_refs(r)
+    arch = structure.render_architecture(kg.architecture())
+    assert arch.startswith("2 files") or "files in" in arch.splitlines()[0]

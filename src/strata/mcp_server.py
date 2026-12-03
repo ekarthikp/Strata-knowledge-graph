@@ -31,6 +31,7 @@ Structure questions have one-call answers, one short line per result. Each ends 
 that name has already been run over the indexed files and every matching line is accounted for in the answer
 (calls, imports, uses as a value, look-alikes), so a second grep can only return the same lines:
   who calls X / callers of callers  -> kg_callers        where is name N used, and inside which function -> kg_refs
+  what does X call                   -> kg_callees
   which function is at file:line    -> kg_where          which functions touch table T                  -> kg_table_users
   how is file A connected to others, or to file B (calls, includes, declarations, tables, ports) -> kg_connections
   AUTOSAR: one element with every property -> kg_node with its path; every value of a parameter -> kg_values
@@ -105,6 +106,15 @@ TOOLS: list[dict[str, Any]] = [
      "inputSchema": {"type": "object", "required": ["name"], "properties": {
          "name": _s("Parameter or property name"), "value": _s("Only elements where it has this value"),
          "under": _s("Only under an AUTOSAR path (/Com/Com/ComConfig_0), a file or folder of the repository, or file.arxml:/path"), "limit": _i("Max rows", 400)}}},
+    {"name": "kg_callees",
+     "description": "What a function or method calls (or constructs): one line per callee as `path:line  Class.function` "
+                    "with the lines it is called from, then the calls into outside code (stdlib, packages) by name. "
+                    "depth=2 adds what those call. Calls on values whose type is unknown are not linked.",
+     "inputSchema": {"type": "object", "required": ["ref"], "properties": {
+         "ref": _s("Function name, Class.method, dotted name (pkg.mod.func) or path/file.py:func"),
+         "depth": _i("1 = direct callees, 2 = and what they call", 1),
+         "include_tests": {"type": "boolean", "description": "Include callees in test files (default true)"},
+         "min_conf": _n("Minimum edge confidence", 0.0)}}},
     {"name": "kg_callers",
      "description": "Who calls a function or method (or constructs a class): one line per caller as "
                     "`path:lines  Enclosing.function`, with every line it calls from. depth=2 adds the callers of those "
@@ -230,6 +240,8 @@ class Server:
                 a, p["name"], p.get("value"), p.get("under"), int(p.get("limit", 400)))),
             "kg_callers": lambda p: structure.render_callers(a.callers(
                 p["ref"], int(p.get("depth", 1)), float(p.get("min_conf", 0.0)), tests=bool(p.get("include_tests", True)))),
+            "kg_callees": lambda p: structure.render_callees(a.callees(
+                p["ref"], int(p.get("depth", 1)), float(p.get("min_conf", 0.0)), tests=bool(p.get("include_tests", True)))),
             "kg_refs": lambda p: structure.render_refs(a.refs(p["name"], int(p.get("limit", 300)))),
             "kg_where": lambda p: structure.render_where(a.where(*p["locations"])),
             "kg_table_users": lambda p: structure.render_table_users(
@@ -255,7 +267,7 @@ class Server:
                                               p.get("kinds"), bool(p.get("include_tests", False)))["text"],
             "kg_query": lambda p: a.query(p["cypher"], int(p.get("limit", 50)), float(p.get("min_conf", 0.0))),
             "kg_locate": lambda p: a.locate(p["query"], int(p.get("limit", 10)), include_tests=bool(p.get("include_tests", False))),
-            "kg_architecture": lambda p: a.architecture(int(p.get("top", 20))),
+            "kg_architecture": lambda p: structure.render_architecture(a.architecture(int(p.get("top", 20)))),
             "kg_refresh": lambda p: self._refresh(),
         }  # fmt: skip
 

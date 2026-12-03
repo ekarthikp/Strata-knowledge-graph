@@ -106,9 +106,12 @@ def _row_to_node(r: Sequence[Any]) -> Node:
 
 
 class Store:
-    def __init__(self, path: str | Path, read_only: bool = False):
+    def __init__(self, path: str | Path, read_only: bool = False, staging: bool = False):
+        """``staging``: a throw-away shard database (see :mod:`strata.shard`). Its full-text rows go to a
+        plain table, so the main graph can copy them in one statement, and it skips durability."""
         self.path = str(path)
         self.read_only = read_only
+        self.staging = staging
         if read_only:
             self.db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, isolation_level=None,
                                       check_same_thread=False)
@@ -116,8 +119,12 @@ class Store:
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
-            self.db.execute("PRAGMA journal_mode=WAL")
-            self.db.execute("PRAGMA synchronous=NORMAL")
+            if staging:
+                self.db.execute("PRAGMA journal_mode=OFF")
+                self.db.execute("PRAGMA synchronous=OFF")
+            else:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA synchronous=NORMAL")
             old_refs = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='refs' AND type='table'").fetchone()
             self.db.executescript(_DDL)
             if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='fts'").fetchone():
@@ -125,6 +132,9 @@ class Store:
                     self.db.execute(_FTS_DDL)
                 except sqlite3.OperationalError:  # SQLite older than 3.43
                     self.db.execute(_FTS_DDL_OLD)
+            if staging:
+                self.db.execute("CREATE TABLE IF NOT EXISTS stage_fts(rowid INTEGER PRIMARY KEY, name, qname, tokens, "
+                                "signature, doc, body)")  # fmt: skip
             if old_refs:
                 self._migrate_v1()
             if self.meta_get("schema_version") is None:
@@ -392,7 +402,8 @@ class Store:
             keep = {f[0] for f in fts_rows}
             text_rows = [t for t in text_rows if t[0] in keep]
             mapping = survivors
-        self.db.executemany("INSERT INTO fts(rowid, name, qname, tokens, signature, doc, body) VALUES(?,?,?,?,?,?,?)",
+        fts = "stage_fts" if self.staging else "fts"
+        self.db.executemany(f"INSERT INTO {fts}(rowid, name, qname, tokens, signature, doc, body) VALUES(?,?,?,?,?,?,?)",
                             fts_rows)  # fmt: skip
         self.db.executemany("INSERT OR REPLACE INTO texts(node_id, data) VALUES(?,?)", text_rows)
         return mapping
