@@ -263,6 +263,11 @@ class Store:
     def bump_version(self) -> int:
         v = self.graph_version + 1
         self.meta_set("graph_version", str(v))
+        # renewed at every change: a saved graph snapshot (see strata.graph) must match it, not just the version,
+        # which starts from 1 again when a graph is rebuilt from scratch
+        import os
+
+        self.meta_set("graph_token", os.urandom(8).hex())
         return v
 
     # ---------------------------------------------------------------- sources

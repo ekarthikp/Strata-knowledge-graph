@@ -220,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                             max_commits=args.max_commits, ref=args.ref, depth=args.depth, include=args.include,
                             exclude=args.exclude, gitignore=not args.no_gitignore,
                             **({"scip": args.scip} if args.scip else {}))  # fmt: skip
+            _ = kg.graph  # build and save the graph snapshot now, so the first query does not pay for it
             st = kg.stats()
             worst = 0.0
             for r in reps:

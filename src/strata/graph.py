@@ -7,9 +7,19 @@ PageRank - so a 5-hop traversal over a million edges costs milliseconds, with
 no per-hop database round trip.
 
 The snapshot is rebuilt lazily whenever the store's ``graph_version`` moves.
+Building it from SQLite takes seconds on a large graph (2.8 s for 233k edges),
+and every CLI command is a new process, so the arrays are also saved next to
+the database (``graph.db.csr``) and memory-mapped by the next process. The
+file is stamped with the graph's version and a token renewed at every change;
+anything that does not match, or cannot be read or written, means building
+from SQLite as before.
 """
 from __future__ import annotations
 
+import json
+import mmap
+import os
+import struct
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -38,6 +48,120 @@ class Graph:
         v = self.store.graph_version
         if v == self.version:
             return self
+        stamp = self._stamp(v)
+        if not (stamp and self._load_sidecar(stamp)):
+            self._build()
+            if stamp:
+                self._save_sidecar(stamp)
+        self._ppr_cache: dict[tuple, tuple] = {}
+        self._rank: np.ndarray | None = None
+        self.version = v
+        return self
+
+    # ------------------------------------------------------- saved snapshot
+    _MAGIC = b"STRATACSR\x01"
+    _ARRAYS = ("ids", "kind", "fwd0", "fwd1", "fwd2", "fwd3", "rev0", "rev1", "rev2", "rev3",
+               "e_src", "e_dst", "e_type", "e_conf", "is_test", "in_tests")  # fmt: skip
+
+    def _sidecar_path(self) -> str | None:
+        p = self.store.path
+        if not p or p == ":memory:" or os.environ.get("STRATA_GRAPH_CACHE", "1") == "0":
+            return None
+        return p + ".csr"
+
+    def _stamp(self, version: int) -> dict | None:
+        """What a saved snapshot must match: the version alone is not enough (a graph rebuilt from scratch counts
+        from 1 again), so also a token renewed at every change and the row counts."""
+        if self._sidecar_path() is None:
+            return None
+        try:
+            db = self.store.db
+            n, maxid = db.execute("SELECT count(*), coalesce(max(id), 0) FROM nodes").fetchone()
+            m = db.execute("SELECT count(*) FROM edges").fetchone()[0]
+            return {"format": 1, "version": version, "token": self.store.meta_get("graph_token") or "",
+                    "nodes": n, "max_id": maxid, "edges": m}  # fmt: skip
+        except Exception:
+            return None
+
+    def _load_sidecar(self, stamp: dict) -> bool:
+        path = self._sidecar_path()
+        ok = False
+        try:
+            with open(path, "rb") as f:
+                if f.read(len(self._MAGIC)) != self._MAGIC:
+                    return False
+                (hlen,) = struct.unpack("<Q", f.read(8))
+                if hlen > 1 << 24:
+                    return False
+                head = json.loads(f.read(hlen))
+                if head.get("stamp") != stamp:
+                    return False
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            ok = False
+            arrs = {}
+            for spec in head["arrays"]:
+                dt = np.dtype(spec["dtype"])
+                count = int(np.prod(spec["shape"])) if spec["shape"] else 1
+                if spec["offset"] + count * dt.itemsize > len(mm):
+                    raise ValueError("truncated")
+                arrs[spec["name"]] = np.frombuffer(mm, dtype=dt, count=count, offset=spec["offset"]).reshape(spec["shape"])
+            ok = set(arrs) == set(self._ARRAYS)
+        except Exception:  # missing, truncated or garbled: build from SQLite instead
+            pass
+        if not ok:
+            try:
+                mm.close()  # type: ignore[possibly-undefined]
+            except Exception:
+                pass
+            return False
+        self._mm = mm  # the arrays are views of this mapping
+        self.n, self.m = int(head["n"]), int(head["m"])
+        self.kinds, self.etypes = list(head["kinds"]), list(head["etypes"])
+        self.ecode = {t: i for i, t in enumerate(self.etypes)}
+        self.ids, self.kind = arrs["ids"], arrs["kind"]
+        self.fwd = (arrs["fwd0"], arrs["fwd1"], arrs["fwd2"], arrs["fwd3"])
+        self.rev = (arrs["rev0"], arrs["rev1"], arrs["rev2"], arrs["rev3"])
+        self.e_src, self.e_dst, self.e_type, self.e_conf = arrs["e_src"], arrs["e_dst"], arrs["e_type"], arrs["e_conf"]
+        self.is_test, self.in_tests = arrs["is_test"], arrs["in_tests"]
+        return True
+
+    def _save_sidecar(self, stamp: dict) -> None:
+        """Write to a temporary file in the same folder and swap it in, so a reader never sees half a file."""
+        path = self._sidecar_path()
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            vals = {"ids": self.ids, "kind": self.kind, "e_src": self.e_src, "e_dst": self.e_dst, "e_type": self.e_type,
+                    "e_conf": self.e_conf, "is_test": self.is_test, "in_tests": self.in_tests}  # fmt: skip
+            for k in range(4):
+                vals[f"fwd{k}"], vals[f"rev{k}"] = self.fwd[k], self.rev[k]
+            rel, off = [], 0
+            for name in self._ARRAYS:
+                a = vals[name]
+                off = (off + 63) // 64 * 64
+                rel.append((name, np.dtype(a.dtype).str, list(a.shape), off))
+                off += a.nbytes
+            base = 0
+            for _ in range(16):  # the arrays start after the header, whose length depends on the offsets written in it
+                specs = [{"name": nm, "dtype": dt, "shape": sh, "offset": base + o} for nm, dt, sh, o in rel]
+                head = {"stamp": stamp, "n": self.n, "m": self.m, "kinds": self.kinds, "etypes": self.etypes, "arrays": specs}
+                hb = json.dumps(head, separators=(",", ":")).encode()
+                need = (len(self._MAGIC) + 8 + len(hb) + 63) // 64 * 64
+                if need == base:
+                    break
+                base = need
+            with open(tmp, "wb") as f:
+                f.write(self._MAGIC + struct.pack("<Q", len(hb)) + hb)
+                for sp, name in zip(specs, self._ARRAYS):
+                    f.write(b"\0" * (sp["offset"] - f.tell()))
+                    f.write(np.ascontiguousarray(vals[name]).tobytes())
+            os.replace(tmp, path)
+        except Exception:  # a read-only folder, a full disk: the snapshot is an optimisation only
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def _build(self) -> None:
         db = self.store.db
         rows = db.execute("SELECT id, kind FROM nodes ORDER BY id").fetchall()
         self.n = len(rows)
@@ -75,10 +199,6 @@ class Graph:
         aux = [r[0] for r in db.execute("SELECT id FROM nodes WHERE props LIKE '%\"in_test_file\"%'")]
         if aux:
             self.in_tests[self.idx_many(aux)] = True
-        self._ppr_cache: dict[tuple, tuple] = {}
-        self._rank: np.ndarray | None = None
-        self.version = v
-        return self
 
     def _csr(self, a: np.ndarray, b: np.ndarray, et: np.ndarray, cf: np.ndarray):
         order = np.lexsort((b, et, a))
