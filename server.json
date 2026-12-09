@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ekarthikp/strata",
+  "title": "Strata",
+  "description": "Code knowledge graph for coding agents: callers, impact, tests and paths, with confidence on edges.",
+  "repository": {
+    "url": "https://github.com/ekarthikp/Strata-knowledge-graph",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "strata-kg",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "STRATA_DB",
+          "description": "Path to the graph built by `strata index`. Default: .strata/graph.db in the working directory.",
+          "format": "filepath",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

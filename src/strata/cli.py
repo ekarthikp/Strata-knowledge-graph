@@ -189,6 +189,11 @@ def _parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser("remove", help="remove a source from the graph")
     a.add_argument("source")
+
+    # `--db` is also accepted after the command (`strata serve --db PATH`), the form that
+    # `mcp-config` prints. SUPPRESS keeps a value that was given before the command.
+    for sp in sub.choices.values():
+        sp.add_argument("--db", default=argparse.SUPPRESS, help="graph database file (same as --db before the command)")
     return p
 
 

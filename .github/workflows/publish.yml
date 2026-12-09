@@ -1,0 +1,120 @@
+# Publishes a release to PyPI, then lists it in the official MCP Registry.
+#
+# No stored secrets: both steps sign in with GitHub's OIDC token.
+#   PyPI          trusted publishing. One-time setup on pypi.org (Publishing > add a
+#                 pending publisher): project strata-kg, owner ekarthikp, repository
+#                 Strata-knowledge-graph, workflow publish.yml, environment pypi.
+#   MCP Registry  `mcp-publisher login github-oidc` grants the io.github.ekarthikp/*
+#                 namespace to workflows in this account's repositories.
+#
+# To release: set the same version in pyproject.toml, src/strata/__init__.py and
+# server.json, merge, then publish a GitHub release tagged v<version>.
+
+name: publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pypi:
+    name: Build and publish to PyPI
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # PyPI trusted publishing
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Read the version and check that every file agrees
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")"
+          init="$(python -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('src/strata/__init__.py').read()).group(1))")"
+          server="$(python -c "import json; d = json.load(open('server.json')); print(d['version'], d['packages'][0]['version'])")"
+          echo "pyproject=$version  __init__=$init  server.json=$server"
+          [ "$version" = "$init" ] || { echo "::error::src/strata/__init__.py says $init"; exit 1; }
+          [ "$server" = "$version $version" ] || { echo "::error::server.json says $server"; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match version $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+          pytest -q
+
+      - name: Build
+        run: |
+          pip install build
+          python -m build
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  mcp-registry:
+    name: Publish to the MCP Registry
+    needs: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # MCP Registry sign-in
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+      VERSION: ${{ needs.pypi.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # The registry reads the package's page on PyPI to check ownership, so wait for it.
+      - name: Wait for the release to appear on PyPI
+        run: |
+          for i in $(seq 1 30); do
+            if curl --fail --silent --output /dev/null "https://pypi.org/pypi/strata-kg/${VERSION}/json"; then
+              echo "strata-kg ${VERSION} is on PyPI"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::strata-kg ${VERSION} did not appear on PyPI within 5 minutes"; exit 1
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Sign in to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server.json
+        run: ./mcp-publisher publish

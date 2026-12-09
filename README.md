@@ -1,11 +1,21 @@
 # Strata
 
+[![tests](https://github.com/ekarthikp/Strata-knowledge-graph/actions/workflows/tests.yml/badge.svg)](https://github.com/ekarthikp/Strata-knowledge-graph/actions/workflows/tests.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+<!-- mcp-name: io.github.ekarthikp/strata -->
+
 A knowledge graph engine for coding agents. It turns code, documentation, data and git history into **one typed graph** with confidence on every edge, and gives agents multi-hop tools over it through MCP, a CLI and a Python API.
 
 ```
 strata index . https://github.com/org/other-repo.git s3://lake/warehouse postgresql://ro@db/app
 strata serve          # MCP server: any agent can now query the graph
 ```
+
+![Strata indexes Flask in about a second, then answers who calls a method, what a change affects and which tests to run](https://raw.githubusercontent.com/ekarthikp/Strata-knowledge-graph/main/docs/demo.gif)
+
+The recording is real output on Flask. [`docs/demo/make_demo.py`](docs/demo/make_demo.py) regenerates it.
 
 ## What makes it different
 
@@ -418,7 +428,7 @@ src/strata/
   query/cypher.py query parser and executor
   api.py          overview, node, traverse, paths, impact, context
   mcp_server.py   MCP stdio server          cli.py     command line
-tests/            51 end-to-end tests over a workspace spanning every format
+tests/            81 tests, most of them end to end over a workspace spanning every format
 skill/            agent skill (SKILL.md) that teaches the workflow
 docs/ARCHITECTURE.md, docs/RESEARCH.md
 ```
