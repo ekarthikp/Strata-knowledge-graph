@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,21 +8,44 @@ version = "0.1.0"
 description = "Knowledge graph engine for coding agents: code, docs, data and history in one typed, multi-hop graph."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Karthik Krishnan" }]
+keywords = ["knowledge-graph", "mcp", "code-intelligence", "static-analysis", "coding-agents", "tree-sitter", "scip", "autosar"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = ["numpy>=1.24"]
 
+[project.urls]
+Homepage = "https://github.com/ekarthikp/Strata-knowledge-graph"
+Repository = "https://github.com/ekarthikp/Strata-knowledge-graph"
+Issues = "https://github.com/ekarthikp/Strata-knowledge-graph/issues"
+
 [project.optional-dependencies]
-code = ["tree-sitter>=0.23", "tree-sitter-language-pack>=1.23.1"]
+# tree-sitter-language-pack 2.x has no get_parser / get_language, so every non-Python file
+# fails with "grammar unavailable". Stay on 1.x until the extractor is ported.
+code = ["tree-sitter>=0.23", "tree-sitter-language-pack>=1.23.1,<2"]
 docs = ["pypdf>=4", "python-docx>=1.1"]
 data = ["sqlglot>=25", "openpyxl>=3.1", "pyarrow>=14"]
 lake = ["fsspec>=2024.2", "pyarrow>=14"]
 db = ["sqlalchemy>=2.0"]
-all = ["tree-sitter>=0.23", "tree-sitter-language-pack>=1.23.1", "pypdf>=4", "python-docx>=1.1", "sqlglot>=25",
+all = ["tree-sitter>=0.23", "tree-sitter-language-pack>=1.23.1,<2", "pypdf>=4", "python-docx>=1.1", "sqlglot>=25",
        "openpyxl>=3.1", "pyarrow>=14", "fsspec>=2024.2", "sqlalchemy>=2.0"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "reportlab>=4"]
 
 [project.scripts]
 strata = "strata.cli:main"
+# same command under the package's name, so `uvx strata-kg serve` works
+strata-kg = "strata.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

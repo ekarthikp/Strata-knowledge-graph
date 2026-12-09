@@ -604,6 +604,26 @@ def test_cli_answers_a_miss_on_stdout(tmp_path, capsys):
     assert "CALLS in (3)" in out and "app.py:6  a" in out and "{" not in out
 
 
+def test_cli_takes_db_after_the_command_as_mcp_config_prints_it(tmp_path, capsys):
+    from strata.cli import _parser, main
+
+    kg = _mini(tmp_path)
+    kg.close()
+    db = str(tmp_path / "g.db")
+    # the command `mcp-config` tells people to run must parse
+    assert main(["--db", db, "mcp-config"]) == 0
+    printed = capsys.readouterr()
+    args = json.loads(printed.out)["mcpServers"]["strata"]["args"]
+    assert args[:2] == ["serve", "--db"]
+    assert _parser().parse_args(args).db == os.path.abspath(db)
+    assert "strata serve --db" in printed.err
+    # after the command, before the command, and the later one wins when both are given
+    assert main(["callers", "src/util.py:helper", "--db", db]) == 0
+    capsys.readouterr()
+    assert _parser().parse_args(["--db", "a.db", "status"]).db == "a.db"
+    assert _parser().parse_args(["--db", "a.db", "status", "--db", "b.db"]).db == "b.db"
+
+
 def test_map_page_names_where_to_start_and_what_to_do(tmp_path):
     from strata.viz import render_map
 

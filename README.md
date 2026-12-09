@@ -1,11 +1,21 @@
 # Strata
 
+[![tests](https://github.com/ekarthikp/Strata-knowledge-graph/actions/workflows/tests.yml/badge.svg)](https://github.com/ekarthikp/Strata-knowledge-graph/actions/workflows/tests.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+<!-- mcp-name: io.github.ekarthikp/strata -->
+
 A knowledge graph engine for coding agents. It turns code, documentation, data and git history into **one typed graph** with confidence on every edge, and gives agents multi-hop tools over it through MCP, a CLI and a Python API.
 
 ```
 strata index . https://github.com/org/other-repo.git s3://lake/warehouse postgresql://ro@db/app
 strata serve          # MCP server: any agent can now query the graph
 ```
+
+![Strata indexes Flask in about a second, then answers who calls a method, what a change affects and which tests to run](https://raw.githubusercontent.com/ekarthikp/Strata-knowledge-graph/main/docs/demo.gif)
+
+The recording is real output on Flask. [`docs/demo/make_demo.py`](docs/demo/make_demo.py) regenerates it.
 
 ## What makes it different
 
@@ -201,7 +211,7 @@ With agents (fully correct · tool output read per question, in tokens · all to
 | Sonnet | 11/12 · 1,100 · 96k · 3.5 | 12/12 · 510 · 78k · 2.2 | 12/12 · 2,140 · 119k · 3.5 | 12/12 · 2,710 · 102k · 3.5 |
 | Opus | 12/12 · 1,970 · 116k · 5.1 | 12/12 · 380 · 77k · 2.8 | 12/12 · 1,730 · 114k · 5.3 | 12/12 · 2,920 · 136k · 5.2 |
 
-With an agent, accuracy is at the ceiling for every tool, so the difference is cost: Strata used the fewest tokens and the least time with every model, and Haiku with Strata matched Opus without it at well under half the tokens. The Graphify agents ran Graphify for only 0 - 8% of their commands (they preferred grep), so that column mostly measures grep. code-review-graph's output is JSON, which made its arms read more than the no-tool arms for Sonnet and Opus. Caveats: one run per arm, one Python repository, question shapes Strata was built for, and two questions about tables the other two tools do not model. Five agents broke the one-call-at-a-time rule; that changes nothing that was logged, so their answers were kept. One reference answer was wrong at first (the generator counted `re.match()` as calls to a function named `match`) and was corrected by hand; every arm was scored against the corrected one.
+With an agent, accuracy is at the ceiling for every tool, so the difference is cost: Strata used the fewest tokens and the least time with every model, and Haiku with Strata matched Opus without it on accuracy, using 85k tokens against 116k and 1.8 minutes against 5.1. The Graphify agents ran Graphify for only 0 - 8% of their commands (they preferred grep), so that column mostly measures grep. code-review-graph's output is JSON, which made its arms read more than the no-tool arms for Sonnet and Opus. Caveats: one run per arm, one Python repository, question shapes Strata was built for, and two questions about tables the other two tools do not model. Five agents broke the one-call-at-a-time rule; that changes nothing that was logged, so their answers were kept. One reference answer was wrong at first (the generator counted `re.match()` as calls to a function named `match`) and was corrected by hand; every arm was scored against the corrected one.
 
 ### AUTOSAR configuration questions, grep against Strata
 
@@ -418,7 +428,7 @@ src/strata/
   query/cypher.py query parser and executor
   api.py          overview, node, traverse, paths, impact, context
   mcp_server.py   MCP stdio server          cli.py     command line
-tests/            51 end-to-end tests over a workspace spanning every format
+tests/            81 tests, most of them end to end over a workspace spanning every format
 skill/            agent skill (SKILL.md) that teaches the workflow
 docs/ARCHITECTURE.md, docs/RESEARCH.md
 ```
